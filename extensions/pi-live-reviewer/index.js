@@ -1,27 +1,30 @@
 /**
- * pi-live-reviewer — Async over-the-shoulder shadow code reviewer for PiChamber
- * and plain Pi CLI.
+ * pi-live-reviewer — Async over-the-shoulder shadow + Pre-PR code reviewer for
+ * PiChamber and plain Pi CLI.
  *
  * - Zero default prompt token overhead: no LLM tools registered, no system-prompt hooks.
- * - Auto-enabled on new sessions by default (`defaultEnabled: true`) whenever a
- *   reviewer model is configured or a separate-provider model is available, with
- *   1-click pause in the composer menu (`pichamber.control`, `kind: 'menu'`),
- *   `/live-review` settings (`pichamber.form`), and a Critical-only chat card
- *   (`pichamber.card`) with a 1-click "Open Live Reviewer" panel button.
- * - Single-flight / cancel-superseded background execution of read-only child
- *   `pi --mode json -p --no-session --no-extensions ...` so GPU 1 never stalls.
- * - Registers active background runs with PiChamber's session liveness registry
- *   (`Symbol.for('@agegr/pi-web/session-liveness/v1')`) and cleans up children on
- *   `session_shutdown`.
- * - Autonomous Critical self-improvement by default (`autoSend: 'critical_only'`)
- *   with fingerprint dedupe, diff-hash dedupe, cooldown, and consecutive-steer
- *   circuit breaker; human-in-the-loop (`autoSend: 'off'`) remains selectable.
+ * - Supports `working`, `staged`, and `branch` (Pre-PR vs base) review scopes,
+ *   model dropdowns with separate-provider priority, and `--thinking` control.
+ * - Clickable Critical chat cards (`blocks: [{ component: 'items' }]`) open the
+ *   Live Reviewer panel directly at the finding's detail view with diff hunks,
+ *   delta status (`New` / `Still open` / `Resolved`), Draft-in-composer, and
+ *   Suppress-in-repo-rules actions.
+ * - Streams live `read_only_tools` inspection telemetry, registers a native
+ *   `pi-live-reviewer` message renderer, reports child token usage to Pi's
+ *   session ledger, and broadcasts reviewer config over `pi.events`.
  */
 
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { collectWorkspaceDiff, normalizeRepoPath, sliceUtf8Bytes } from './lib/diff.js';
+import {
+  VALID_REVIEW_SCOPES,
+  collectWorkspaceDiff,
+  extractDiffHunk,
+  normalizeRepoPath,
+  normalizeReviewScope,
+  sliceUtf8Bytes,
+} from './lib/diff.js';
 import {
   LANGUAGE_RULE_PACKS,
   detectMatchingLanguagePacks,
@@ -40,11 +43,21 @@ import {
   applyPiJsonEvent,
   buildReviewPrompt,
   countBySeverity,
+  createLiveReviewerMessageRenderer,
   formatCliStatus,
   formatFindingsForCoder,
   parseReviewResponse,
 } from './lib/reviewer.js';
-import { CHILD_RECURSION_ENV_KEY, getModelExtensionArgs, killProcessTree, spawnPiChild } from './lib/spawn.js';
+import {
+  CHILD_RECURSION_ENV_KEY,
+  VALID_THINKING_LEVELS,
+  getModelExtensionArgs,
+  getThinkingArgs,
+  killProcessTree,
+  normalizeThinkingLevel,
+  reportChildUsage,
+  spawnPiChild,
+} from './lib/spawn.js';
 
 export const PANEL_ID = 'live-reviewer';
 export const CONTROL_ID = 'live-review';
@@ -53,6 +66,8 @@ export const DEFAULT_RUN_TIMEOUT_MS = 120_000;
 export const DEFAULT_DEBOUNCE_SEC = 6;
 export const MAX_PROJECT_RULES_BYTES = 4 * 1024;
 export const PROJECT_RULES_REL_PATH = path.join('.pi', 'live-reviewer-rules.md');
+const CUSTOM_MODEL_OPTION = 'Custom (enter below)';
+const SEPARATE_PROVIDER_SUFFIX = ' (separate provider)';
 
 const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'powershell']);
 const FILE_EDIT_TOOLS = new Set(['edit', 'write']);
@@ -75,15 +90,8 @@ function getActiveModelSpec(ctx) {
   return String(m.id || '');
 }
 
-/**
- * Discover a sensible alternate-provider model from Pi's configured models
- * (never hardcoding LAN IPs, hostnames, or provider names).
- */
-export function suggestReviewerModel(ctx, { requireDifferentProvider = false } = {}) {
-  const activeSpec = getActiveModelSpec(ctx);
-  const activeProvider = extractProvider(activeSpec);
+function collectAvailableModelSpecs(ctx) {
   const candidates = [];
-
   try {
     const available = typeof ctx?.modelRegistry?.getAvailable === 'function'
       ? ctx.modelRegistry.getAvailable()
@@ -101,8 +109,55 @@ export function suggestReviewerModel(ctx, { requireDifferentProvider = false } =
       if (m?.provider && m?.id) candidates.push(`${m.provider}/${m.id}`);
     }
   }
+  return [...new Set(candidates)];
+}
 
-  const unique = [...new Set(candidates)];
+export function buildModelSelectOptions(ctx, currentModel = '') {
+  const activeSpec = getActiveModelSpec(ctx);
+  const activeProvider = extractProvider(activeSpec);
+  const unique = collectAvailableModelSpecs(ctx);
+  if (unique.length === 0) return { options: [], initialOption: '', customInitial: currentModel };
+
+  const separate = [];
+  const same = [];
+  for (const spec of unique) {
+    const p = extractProvider(spec);
+    if (p && activeProvider && p !== activeProvider) {
+      separate.push(`${spec}${SEPARATE_PROVIDER_SUFFIX}`);
+    } else {
+      same.push(spec);
+    }
+  }
+  const options = [...separate, ...same, CUSTOM_MODEL_OPTION];
+  const matchedOption = currentModel
+    ? options.find((opt) => stripModelOptionLabel(opt) === currentModel)
+    : '';
+  if (matchedOption) {
+    return { options, initialOption: matchedOption, customInitial: '' };
+  }
+  if (currentModel) {
+    return { options, initialOption: CUSTOM_MODEL_OPTION, customInitial: currentModel };
+  }
+  return { options, initialOption: options[0] || CUSTOM_MODEL_OPTION, customInitial: '' };
+}
+
+export function stripModelOptionLabel(option) {
+  const clean = String(option || '').trim();
+  if (clean === CUSTOM_MODEL_OPTION) return '';
+  if (clean.endsWith(SEPARATE_PROVIDER_SUFFIX)) {
+    return clean.slice(0, -SEPARATE_PROVIDER_SUFFIX.length).trim();
+  }
+  return clean;
+}
+
+/**
+ * Discover a sensible alternate-provider model from Pi's configured models
+ * (never hardcoding LAN IPs, hostnames, or provider names).
+ */
+export function suggestReviewerModel(ctx, { requireDifferentProvider = false } = {}) {
+  const activeSpec = getActiveModelSpec(ctx);
+  const activeProvider = extractProvider(activeSpec);
+  const unique = collectAvailableModelSpecs(ctx);
   const diffProvider = unique.find((spec) => {
     const p = extractProvider(spec);
     return p && activeProvider && p !== activeProvider;
@@ -127,6 +182,8 @@ async function loadSavedPreferences(configPath) {
     return {
       defaultEnabled: typeof parsed.defaultEnabled === 'boolean' ? parsed.defaultEnabled : undefined,
       reviewerModel: typeof parsed.reviewerModel === 'string' ? parsed.reviewerModel.trim() : '',
+      thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
+      scope: normalizeReviewScope(parsed.scope),
       triggerMode: parsed.triggerMode === 'edit_debounced' ? 'edit_debounced' : 'turn_end',
       debounceSec: Number.isFinite(Number(parsed.debounceSec))
         ? Math.min(60, Math.max(2, Math.round(Number(parsed.debounceSec))))
@@ -146,6 +203,8 @@ async function savePreferences(configPath, prefs) {
     const clean = {
       defaultEnabled: prefs.defaultEnabled !== false,
       reviewerModel: String(prefs.reviewerModel || '').trim(),
+      thinkingLevel: normalizeThinkingLevel(prefs.thinkingLevel),
+      scope: normalizeReviewScope(prefs.scope),
       triggerMode: prefs.triggerMode === 'edit_debounced' ? 'edit_debounced' : 'turn_end',
       debounceSec: Math.min(60, Math.max(2, Math.round(Number(prefs.debounceSec) || DEFAULT_DEBOUNCE_SEC))),
       toolMode: prefs.toolMode === 'read_only_tools' ? 'read_only_tools' : 'diff_only',
@@ -179,12 +238,14 @@ async function loadProjectRules(rootDirs = []) {
 
 function defaultRunReviewerProcess({
   reviewerModel,
+  thinkingLevel = 'default',
   prompt,
   cwd,
   toolMode = 'diff_only',
   signal,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   onChild = () => {},
+  onProgress = () => {},
 }) {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
@@ -195,6 +256,9 @@ function defaultRunReviewerProcess({
       inputTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
+      toolCallCount: 0,
+      currentTool: '',
+      steps: [],
     };
 
     const cliArgs = [
@@ -203,6 +267,7 @@ function defaultRunReviewerProcess({
       '--no-session',
       '--no-extensions',
       ...getModelExtensionArgs(reviewerModel),
+      ...getThinkingArgs(thinkingLevel),
       '--no-skills',
       '--no-mcp',
       '--no-prompt-templates',
@@ -268,10 +333,24 @@ function defaultRunReviewerProcess({
     child.stdout.on('data', (chunk) => {
       stdoutBuffer += chunk.toString('utf8');
       let nl;
+      let sawToolUpdate = false;
       while ((nl = stdoutBuffer.indexOf('\n')) >= 0) {
         const line = stdoutBuffer.slice(0, nl);
         stdoutBuffer = stdoutBuffer.slice(nl + 1);
+        const prevCount = state.toolCallCount;
+        const prevTool = state.currentTool;
+        const prevSteps = state.steps.length;
         applyPiJsonEvent(state, line, Date.now() - startedAt);
+        if (state.toolCallCount !== prevCount || state.currentTool !== prevTool || state.steps.length !== prevSteps) {
+          sawToolUpdate = true;
+        }
+      }
+      if (sawToolUpdate) {
+        onProgress({
+          currentTool: state.currentTool,
+          toolCallCount: state.toolCallCount,
+          steps: state.steps.map((s) => ({ ...s })),
+        });
       }
     });
 
@@ -301,6 +380,7 @@ function defaultRunReviewerProcess({
           outputTokens: state.outputTokens,
           totalTokens: state.totalTokens,
           tokPerSec,
+          steps: state.steps,
         });
       } else {
         settleReject(new Error(state.error || stderrText.trim() || `pi reviewer exited with code ${code}`));
@@ -328,10 +408,20 @@ export function createLiveReviewerExtension({
   autoSteerCooldownMs = DEFAULT_AUTO_STEER_COOLDOWN_MS,
   maxConsecutiveAutoSteers = DEFAULT_MAX_CONSECUTIVE_AUTO_STEERS,
   runTimeoutMs = DEFAULT_RUN_TIMEOUT_MS,
+  panelThrottleMs = 200,
   now = () => Date.now(),
 } = {}) {
   return function liveReviewerExtension(pi) {
     if (process.env[CHILD_RECURSION_ENV_KEY] === '1') return;
+
+    if (typeof pi?.registerMessageRenderer === 'function') {
+      try {
+        pi.registerMessageRenderer('pi-live-reviewer', createLiveReviewerMessageRenderer());
+      } catch {
+        // Non-fatal in headless environments.
+      }
+    }
+
     let activeCtx = null;
     let releaseLiveness = () => {};
     let activeChild = null;
@@ -340,10 +430,13 @@ export function createLiveReviewerExtension({
     let activeCardId = null;
     let lastCardSignature = '';
     let debounceTimer = null;
+    let progressSyncTimer = null;
     let turnHadMutation = false;
     let lastReviewedDiffHash = '';
+    let lastGitRoot = '';
     let reviewerModelAutoPicked = false;
     let userPausedThisSession = false;
+    let previousFindingsByFp = new Map();
     const touchedFiles = new Set();
     const dismissedFingerprints = new Set();
 
@@ -358,6 +451,9 @@ export function createLiveReviewerExtension({
       defaultEnabled: true,
       status: 'idle', // 'idle' | 'reviewing' | 'error'
       reviewerModel: '',
+      thinkingLevel: 'default',
+      scope: 'working', // 'working' | 'staged' | 'branch'
+      lastBaseRef: '',
       activeModel: '',
       sameProviderWarning: false,
       triggerMode: 'turn_end', // 'turn_end' | 'edit_debounced'
@@ -383,7 +479,37 @@ export function createLiveReviewerExtension({
       diffTruncated: false,
       supersededCount: 0,
       reviewCount: 0,
+      currentTool: '',
+      liveSteps: [],
+      resolvedSinceLastReview: [],
       findings: [],
+    };
+
+    const broadcastReviewerModel = () => {
+      try {
+        pi?.events?.emit?.('pi-live-reviewer:model', {
+          reviewerModel: state.reviewerModel,
+          thinkingLevel: state.thinkingLevel,
+        });
+      } catch {}
+    };
+
+    try {
+      pi?.events?.on?.('pi-live-reviewer:query-model', (payload) => {
+        if (payload && typeof payload.respond === 'function') {
+          payload.respond({
+            reviewerModel: state.reviewerModel,
+            thinkingLevel: state.thinkingLevel,
+          });
+        }
+      });
+    } catch {}
+
+    const clearProgressSyncTimer = () => {
+      if (progressSyncTimer) {
+        clearTimeout(progressSyncTimer);
+        progressSyncTimer = null;
+      }
     };
 
     const updateDerivedModelFlags = (ctx) => {
@@ -398,6 +524,7 @@ export function createLiveReviewerExtension({
     };
 
     const syncUi = async (ctx, { initial = false } = {}) => {
+      clearProgressSyncTimer();
       const targetCtx = ctx || activeCtx;
       if (!targetCtx) return;
       updateDerivedModelFlags(targetCtx);
@@ -443,11 +570,20 @@ export function createLiveReviewerExtension({
               id: 'review-now',
               label: 'Review now',
               description: state.reviewerModel
-                ? 'Review the current working diff immediately'
+                ? `Review current ${state.scope} diff immediately`
                 : 'Configure a reviewer model first',
               command: 'live-review-now',
               disabled: !state.reviewerModel,
             },
+          {
+            id: 'review-branch',
+            label: 'Review branch (Pre-PR)',
+            description: state.reviewerModel
+              ? 'Run full adversarial diff review against base branch'
+              : 'Configure a reviewer model first',
+            command: 'live-review-branch',
+            disabled: !state.reviewerModel || state.status === 'reviewing',
+          },
           {
             id: 'configure',
             label: 'Configure…',
@@ -489,7 +625,7 @@ export function createLiveReviewerExtension({
             label,
             icon: 'eye',
             description: state.reviewerModel
-              ? `Shadow reviewer: ${state.reviewerModel} (${state.enabled ? state.triggerMode : 'paused'})`
+              ? `Shadow reviewer: ${state.reviewerModel} (${state.enabled ? `${state.scope}/${state.triggerMode}` : 'paused'})`
               : 'Configure and control async shadow code reviewer',
             items: menuItems,
           });
@@ -557,14 +693,23 @@ export function createLiveReviewerExtension({
             title: unsentCriticals.length > 0
               ? `Live Reviewer: ${activeCriticals.length} Critical finding${activeCriticals.length === 1 ? '' : 's'}`
               : `Live Reviewer: ${activeCriticals.length} Critical finding${activeCriticals.length === 1 ? '' : 's'} sent to coder`,
-            component: 'list',
-            props: {
-              items: activeCriticals.slice(0, 6).map((f) => ({
-                label: f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : 'Critical',
-                value: f.sent ? `${f.title} (${f.autoSent ? 'Auto-sent' : 'Sent'})` : f.title,
-                tone: f.sent ? 'success' : 'error',
-              })),
-            },
+            blocks: [
+              {
+                component: 'items',
+                props: {
+                  layout: 'list',
+                  items: activeCriticals.slice(0, 6).map((f) => ({
+                    id: String(f.id || 'finding').slice(0, 64),
+                    title: String(f.title || 'Critical finding').slice(0, 80),
+                    description: String(f.detail || f.fix || '').slice(0, 200),
+                    meta: String(f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : 'Critical').slice(0, 40),
+                    status: f.sent
+                      ? { label: f.autoSent ? 'Auto-sent' : 'Sent', tone: 'success', state: 'done' }
+                      : { label: 'Critical', tone: 'error', state: 'failed' },
+                  })),
+                },
+              },
+            ],
             actions: [
               { label: 'Open Live Reviewer', open: { panel: PANEL_ID }, icon: 'eye' },
               ...(unsentCriticals.length > 0
@@ -627,6 +772,15 @@ export function createLiveReviewerExtension({
       }
     };
 
+    const scheduleProgressSync = (ctx) => {
+      if (progressSyncTimer) return;
+      progressSyncTimer = setTimeout(() => {
+        progressSyncTimer = null;
+        void syncUi(ctx);
+      }, panelThrottleMs);
+      if (typeof progressSyncTimer.unref === 'function') progressSyncTimer.unref();
+    };
+
     const sendFindingsToCoder = (ctx, findingsToSend, { autoSent = false, diffHash = '' } = {}) => {
       const items = (findingsToSend || []).filter((f) => f && !f.dismissed);
       if (items.length === 0) return false;
@@ -677,6 +831,8 @@ export function createLiveReviewerExtension({
         const prompt = buildReviewPrompt({
           diffText: job.diff.diffText,
           branch: job.diff.branch,
+          baseRef: job.diff.baseRef,
+          scope: job.scope,
           touchedFiles: job.touchedFiles,
           includedFiles: job.diff.includedFiles,
           languageRules: job.languageRules,
@@ -686,17 +842,27 @@ export function createLiveReviewerExtension({
         });
         return runReviewer({
           reviewerModel: job.reviewerModel,
+          thinkingLevel: job.thinkingLevel,
           prompt,
           cwd: job.cwd,
           toolMode: job.toolMode,
           signal,
           timeoutMs: runTimeoutMs,
           onChild: (child) => { activeChild = child; },
+          onProgress: (prog) => {
+            if (signal.aborted) return;
+            state.currentTool = prog.currentTool || '';
+            state.liveSteps = Array.isArray(prog.steps) ? prog.steps : [];
+            scheduleProgressSync(activeCtx);
+          },
         });
       },
       onStart: (job) => {
         state.status = 'reviewing';
         state.lastError = '';
+        state.currentTool = '';
+        state.liveSteps = [];
+        state.lastBaseRef = job.diff.baseRef || state.lastBaseRef;
         state.diffFilesCount = job.diff.includedFiles.length;
         state.diffBytes = job.diff.byteLength;
         state.diffTruncated = job.diff.truncated;
@@ -709,17 +875,41 @@ export function createLiveReviewerExtension({
       },
       onComplete: (result, job) => {
         const parsed = parseReviewResponse(result.text);
-        const mapped = parsed.findings.map((f) => ({
-          ...f,
-          dismissed: dismissedFingerprints.has(f.fingerprint),
-          sent: autoGuard.sentFingerprints.has(f.fingerprint),
-          autoSent: autoGuard.autoSentFingerprints.has(f.fingerprint),
-        }));
+        const newFpSet = new Set();
+        const mapped = parsed.findings.map((f) => {
+          newFpSet.add(f.fingerprint);
+          return {
+            ...f,
+            hunk: extractDiffHunk(job.diff.diffText, f.file, f.line),
+            delta: state.reviewCount > 0 && previousFindingsByFp.has(f.fingerprint) ? 'persisting' : 'new',
+            dismissed: dismissedFingerprints.has(f.fingerprint),
+            sent: autoGuard.sentFingerprints.has(f.fingerprint),
+            autoSent: autoGuard.autoSentFingerprints.has(f.fingerprint),
+          };
+        });
+
+        const resolvedSinceLast = [];
+        if (state.reviewCount > 0) {
+          for (const [fp, prev] of previousFindingsByFp.entries()) {
+            if (!newFpSet.has(fp) && !dismissedFingerprints.has(fp)) {
+              resolvedSinceLast.push({
+                severity: prev.severity,
+                file: prev.file,
+                line: prev.line,
+                title: prev.title,
+              });
+            }
+          }
+        }
+        previousFindingsByFp = new Map(mapped.map((f) => [f.fingerprint, f]));
 
         state.status = 'idle';
         state.lastError = '';
+        state.currentTool = '';
+        state.liveSteps = [];
         state.summary = parsed.summary;
         state.findings = mapped;
+        state.resolvedSinceLastReview = resolvedSinceLast;
         state.lastReviewedAt = now();
         state.lastDurationMs = result.durationMs;
         state.lastTtftMs = result.ttftMs;
@@ -729,6 +919,15 @@ export function createLiveReviewerExtension({
         lastReviewedDiffHash = job.diffHash;
 
         const targetCtx = activeCtx;
+        reportChildUsage(pi, targetCtx, {
+          kind: 'live-reviewer',
+          modelSpec: job.reviewerModel,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          totalTokens: result.totalTokens,
+          note: `scope=${job.scope || 'working'}`,
+        });
+
         const counts = countBySeverity(state.findings);
 
         // Auto-send Critical (default: critical_only, guarded against ping-pong).
@@ -761,6 +960,8 @@ export function createLiveReviewerExtension({
       },
       onError: (error) => {
         state.status = 'error';
+        state.currentTool = '';
+        state.liveSteps = [];
         state.lastError = String(error?.message || error || 'Review failed');
         void syncUi(activeCtx);
       },
@@ -773,7 +974,7 @@ export function createLiveReviewerExtension({
       }
     };
 
-    const triggerReview = async (ctx, { reason = 'turn_end', force = false } = {}) => {
+    const triggerReview = async (ctx, { reason = 'turn_end', force = false, scopeOverride = '' } = {}) => {
       const targetCtx = ctx || activeCtx;
       if (!targetCtx) return 'no_ctx';
       if (!force && !state.enabled) return 'disabled';
@@ -784,11 +985,15 @@ export function createLiveReviewerExtension({
         return 'unconfigured';
       }
 
+      const effectiveScope = scopeOverride ? normalizeReviewScope(scopeOverride) : state.scope;
       const cwd = targetCtx.cwd || process.cwd();
       const diff = await collectDiff({
         cwd,
         touchedFiles: [...touchedFiles],
+        scope: effectiveScope,
       });
+      if (diff?.gitRoot) lastGitRoot = diff.gitRoot;
+      if (diff?.baseRef) state.lastBaseRef = diff.baseRef;
 
       // Re-check liveness/enabled after async git diff in case the user paused or shut down.
       if (!activeCtx || (!force && !state.enabled)) {
@@ -804,7 +1009,11 @@ export function createLiveReviewerExtension({
         if (force) {
           state.summary = onlySkippedFiles
             ? 'Only skipped/sensitive files changed — nothing sent to reviewer.'
-            : 'Working tree is clean — nothing to review.';
+            : (effectiveScope === 'staged'
+              ? 'No staged changes — nothing to review.'
+              : (effectiveScope === 'branch'
+                ? (diff.baseRef ? `Branch has no diff vs ${diff.baseRef}.` : 'Could not detect a base branch (main/master/origin/HEAD) for branch review.')
+                : 'Working tree is clean — nothing to review.'));
           state.findings = [];
           state.diffFilesCount = 0;
           state.diffBytes = 0;
@@ -817,7 +1026,8 @@ export function createLiveReviewerExtension({
         return 'empty_diff';
       }
 
-      if (!force && diff.diffHash === lastReviewedDiffHash) {
+      const scopedHash = `${effectiveScope}:${diff.diffHash}`;
+      if (!force && scopedHash === lastReviewedDiffHash) {
         return 'unchanged_diff';
       }
 
@@ -833,12 +1043,14 @@ export function createLiveReviewerExtension({
       }
 
       return queue.enqueue({
-        diffHash: diff.diffHash,
+        diffHash: scopedHash,
         diff,
+        scope: effectiveScope,
         cwd,
         reason,
         force,
         reviewerModel: state.reviewerModel,
+        thinkingLevel: state.thinkingLevel,
         toolMode: state.toolMode,
         languageRules,
         projectRules,
@@ -854,7 +1066,8 @@ export function createLiveReviewerExtension({
       const suggested = state.reviewerModel || suggestReviewerModel(targetCtx);
 
       if (pichamber?.form) {
-        const values = await pichamber.form(targetCtx, 'Live Reviewer Settings', [
+        const selectInfo = buildModelSelectOptions(targetCtx, suggested);
+        const fields = [
           {
             id: 'enabled',
             label: 'Enable live review for this session',
@@ -867,13 +1080,46 @@ export function createLiveReviewerExtension({
             type: 'checkbox',
             initial: state.defaultEnabled ? 'true' : 'false',
           },
+          ...(selectInfo.options.length > 0
+            ? [
+              {
+                id: 'reviewerModel',
+                label: 'Reviewer model (separate providers listed first)',
+                type: 'select',
+                options: selectInfo.options,
+                initial: selectInfo.initialOption,
+              },
+              {
+                id: 'customReviewerModel',
+                label: 'Custom reviewer model override (optional)',
+                type: 'text',
+                placeholder: 'provider/model-id',
+                initial: selectInfo.customInitial,
+              },
+            ]
+            : [
+              {
+                id: 'reviewerModel',
+                label: 'Reviewer model ID (prefer separate GPU/provider)',
+                type: 'text',
+                required: true,
+                placeholder: 'provider/model-id',
+                initial: suggested,
+              },
+            ]),
           {
-            id: 'reviewerModel',
-            label: 'Reviewer model ID (prefer separate GPU/provider)',
-            type: 'text',
-            required: true,
-            placeholder: 'provider/model-id',
-            initial: suggested,
+            id: 'thinkingLevel',
+            label: 'Reviewer thinking level (--thinking)',
+            type: 'select',
+            options: [...VALID_THINKING_LEVELS],
+            initial: state.thinkingLevel,
+          },
+          {
+            id: 'scope',
+            label: 'Default review scope',
+            type: 'select',
+            options: [...VALID_REVIEW_SCOPES],
+            initial: state.scope,
           },
           {
             id: 'triggerMode',
@@ -904,11 +1150,17 @@ export function createLiveReviewerExtension({
             options: ['critical_only', 'off'],
             initial: state.autoSend,
           },
-        ]);
+        ];
+
+        const values = await pichamber.form(targetCtx, 'Live Reviewer Settings', fields);
         if (!values) return false;
 
-        state.reviewerModel = String(values.reviewerModel || '').trim();
+        const customSpec = String(values.customReviewerModel || '').trim();
+        const selectedSpec = stripModelOptionLabel(values.reviewerModel);
+        state.reviewerModel = customSpec || selectedSpec;
         state.defaultEnabled = values.defaultEnabled !== 'false';
+        state.thinkingLevel = normalizeThinkingLevel(values.thinkingLevel);
+        state.scope = normalizeReviewScope(values.scope);
         state.triggerMode = values.triggerMode === 'edit_debounced' ? 'edit_debounced' : 'turn_end';
         state.debounceSec = Math.min(60, Math.max(2, Math.round(Number(values.debounceSec) || DEFAULT_DEBOUNCE_SEC)));
         state.toolMode = values.toolMode === 'read_only_tools' ? 'read_only_tools' : 'diff_only';
@@ -934,6 +1186,7 @@ export function createLiveReviewerExtension({
         userPausedThisSession = !state.enabled;
       }
 
+      broadcastReviewerModel();
       await savePreferences(configPath, state);
       if (!state.enabled) {
         clearDebounce();
@@ -943,7 +1196,7 @@ export function createLiveReviewerExtension({
       await syncUi(targetCtx);
       if (!pichamber?.panel) {
         targetCtx.ui?.notify?.(
-          `Live Reviewer configured: ${state.reviewerModel} (${state.triggerMode}, autoSend=${state.autoSend}, ${state.enabled ? 'ON' : 'OFF'}).`,
+          `Live Reviewer configured: ${state.reviewerModel} (scope=${state.scope}, thinking=${state.thinkingLevel}, ${state.triggerMode}, autoSend=${state.autoSend}, ${state.enabled ? 'ON' : 'OFF'}).`,
           'info',
         );
       }
@@ -1020,6 +1273,7 @@ export function createLiveReviewerExtension({
 
     const shutdownCleanly = () => {
       clearDebounce();
+      clearProgressSyncTimer();
       const childToKill = activeChild;
       queue.cancelAll('session_shutdown');
       if (childToKill) {
@@ -1052,6 +1306,7 @@ export function createLiveReviewerExtension({
           state.reviewerModel = alt;
           reviewerModelAutoPicked = true;
           state.enabled = true;
+          broadcastReviewerModel();
         }
         return;
       }
@@ -1063,6 +1318,7 @@ export function createLiveReviewerExtension({
           const alt = suggestReviewerModel(targetCtx, { requireDifferentProvider: true });
           if (alt) {
             state.reviewerModel = alt;
+            broadcastReviewerModel();
           }
         }
       }
@@ -1075,8 +1331,10 @@ export function createLiveReviewerExtension({
       activeCtx = ctx;
       touchedFiles.clear();
       dismissedFingerprints.clear();
+      previousFindingsByFp = new Map();
       turnHadMutation = false;
       lastReviewedDiffHash = '';
+      lastGitRoot = '';
       reviewerModelAutoPicked = false;
       userPausedThisSession = false;
       autoGuard.resetSession();
@@ -1085,6 +1343,10 @@ export function createLiveReviewerExtension({
       state.status = 'idle';
       state.summary = '';
       state.lastError = '';
+      state.currentTool = '';
+      state.liveSteps = [];
+      state.resolvedSinceLastReview = [];
+      state.lastBaseRef = '';
       state.findings = [];
       state.reviewCount = 0;
       state.supersededCount = 0;
@@ -1093,6 +1355,8 @@ export function createLiveReviewerExtension({
 
       const saved = await loadSavedPreferences(configPath);
       state.defaultEnabled = typeof saved.defaultEnabled === 'boolean' ? saved.defaultEnabled : true;
+      state.thinkingLevel = normalizeThinkingLevel(saved.thinkingLevel);
+      state.scope = normalizeReviewScope(saved.scope);
       state.triggerMode = saved.triggerMode || 'turn_end';
       state.debounceSec = saved.debounceSec || DEFAULT_DEBOUNCE_SEC;
       state.toolMode = saved.toolMode || 'diff_only';
@@ -1103,6 +1367,7 @@ export function createLiveReviewerExtension({
         state.reviewerModel = saved.reviewerModel;
         reviewerModelAutoPicked = false;
         state.enabled = state.defaultEnabled;
+        broadcastReviewerModel();
       } else {
         state.reviewerModel = '';
         state.enabled = false;
@@ -1181,7 +1446,7 @@ export function createLiveReviewerExtension({
     // --- Slash commands (for CLI and PiChamber panel/control buttons) ---
 
     pi.registerCommand('live-review', {
-      description: 'Configure or control async shadow reviewer (/live-review [on|off|now|rules|status|clear])',
+      description: 'Configure or control async shadow reviewer (/live-review [on|off|now|branch|staged|working|rules|status|clear])',
       handler: async (args, ctx) => {
         activeCtx = ctx || activeCtx;
         const raw = String(args || '').trim();
@@ -1190,6 +1455,17 @@ export function createLiveReviewerExtension({
         const rest = spaceIdx >= 0 ? raw.slice(spaceIdx + 1).trim() : '';
         if (sub === 'rules') {
           await openRulesForm(activeCtx, rest);
+          return;
+        }
+        if (sub === 'branch') {
+          state.scope = 'branch';
+          await triggerReview(activeCtx, { reason: 'branch_pre_pr', force: true, scopeOverride: 'branch' });
+          return;
+        }
+        if (sub === 'staged' || sub === 'working') {
+          state.scope = sub;
+          await syncUi(activeCtx);
+          await triggerReview(activeCtx, { reason: `scope_${sub}`, force: true, scopeOverride: sub });
           return;
         }
         if (sub === 'on') {
@@ -1219,6 +1495,7 @@ export function createLiveReviewerExtension({
         }
         if (sub === 'clear') {
           state.findings = [];
+          state.resolvedSinceLastReview = [];
           state.summary = '';
           state.lastError = '';
           await syncUi(activeCtx);
@@ -1228,7 +1505,7 @@ export function createLiveReviewerExtension({
           const counts = countBySeverity(state.findings);
           const lines = [
             formatCliStatus(state),
-            `Reviewer: ${state.reviewerModel || '(not set)'} | Trigger: ${state.triggerMode} | Auto-send: ${state.autoSend} | Rules: ${formatEnabledLanguageSummary(state.languageRules, { short: true })}`,
+            `Reviewer: ${state.reviewerModel || '(not set)'} | Scope: ${state.scope} | Thinking: ${state.thinkingLevel} | Trigger: ${state.triggerMode} | Auto-send: ${state.autoSend} | Rules: ${formatEnabledLanguageSummary(state.languageRules, { short: true })}`,
             state.summary ? `Summary: ${state.summary}` : '',
             counts.total > 0
               ? state.findings.filter((f) => !f.dismissed).map((f) => `- [${f.severity.toUpperCase()}] (${f.id}) ${f.file ? `${f.file}${f.line ? `:${f.line}` : ''} — ` : ''}${f.title}`).join('\n')
@@ -1283,11 +1560,34 @@ export function createLiveReviewerExtension({
       },
     });
 
+    pi.registerCommand('live-review-scope', {
+      description: 'Switch Live Reviewer diff scope (working | staged | branch)',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const next = normalizeReviewScope(args);
+        state.scope = next;
+        await syncUi(activeCtx);
+        if (!getPiChamber()?.panel) {
+          activeCtx.ui?.notify?.(`Live Reviewer scope set to: ${next}`, 'info');
+        }
+      },
+    });
+
     pi.registerCommand('live-review-now', {
-      description: 'Run an immediate shadow review of the current working diff',
+      description: 'Run an immediate shadow review of the current diff',
       handler: async (_args, ctx) => {
         activeCtx = ctx || activeCtx;
         await triggerReview(activeCtx, { reason: 'manual', force: true });
+      },
+    });
+
+    pi.registerCommand('live-review-branch', {
+      description: 'Run a Pre-PR adversarial review of the current branch against its base branch',
+      handler: async (_args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        state.scope = 'branch';
+        await syncUi(activeCtx);
+        await triggerReview(activeCtx, { reason: 'branch_pre_pr', force: true, scopeOverride: 'branch' });
       },
     });
 
@@ -1298,6 +1598,8 @@ export function createLiveReviewerExtension({
         clearDebounce();
         queue.cancelAll('cancelled');
         state.status = 'idle';
+        state.currentTool = '';
+        state.liveSteps = [];
         await syncUi(activeCtx);
       },
     });
@@ -1326,6 +1628,72 @@ export function createLiveReviewerExtension({
         });
         if (ok) {
           await syncUi(activeCtx);
+        }
+      },
+    });
+
+    pi.registerCommand('live-review-draft', {
+      description: 'Load a reviewer finding into the composer input for editing before sending',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const target = String(args || '').trim();
+        const finding = state.findings.find((f) => !f.dismissed && f.id === target);
+        if (!finding) {
+          activeCtx.ui?.notify?.('Finding not found to draft.', 'warning');
+          return;
+        }
+        const drafted = formatFindingsForCoder([finding], {
+          reviewerModel: state.reviewerModel,
+          autoSent: false,
+        });
+        if (typeof activeCtx?.ui?.setEditorText === 'function') {
+          activeCtx.ui.setEditorText(drafted);
+          activeCtx.ui?.notify?.('Loaded finding into composer.', 'info');
+        } else {
+          activeCtx.ui?.notify?.(drafted, 'info');
+        }
+      },
+    });
+
+    pi.registerCommand('live-review-suppress', {
+      description: 'Append an ignore note for a finding to .pi/live-reviewer-rules.md and dismiss it',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const target = String(args || '').trim();
+        const finding = state.findings.find((f) => f.id === target);
+        if (!finding) {
+          activeCtx.ui?.notify?.('Finding not found to suppress.', 'warning');
+          return;
+        }
+        const loc = finding.file ? ` in \`${finding.file}\`` : '';
+        const ruleLine = `- Ignore: ${finding.title}${loc}`;
+        if (typeof activeCtx?.ui?.confirm === 'function') {
+          const confirmed = await activeCtx.ui.confirm(
+            'Suppress finding in .pi/live-reviewer-rules.md?',
+            `Append this rule to ${PROJECT_RULES_REL_PATH}?\n\n${ruleLine}`,
+          );
+          if (!confirmed) return;
+        }
+
+        const baseDir = lastGitRoot || activeCtx.cwd || process.cwd();
+        const rulesPath = path.join(baseDir, PROJECT_RULES_REL_PATH);
+        try {
+          await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+          let existing = '';
+          try {
+            existing = await fs.readFile(rulesPath, 'utf8');
+          } catch {}
+          if (!existing.includes(ruleLine)) {
+            const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+            await fs.writeFile(rulesPath, `${existing}${prefix}${ruleLine}\n`, 'utf8');
+          }
+          state.hasProjectRules = true;
+          finding.dismissed = true;
+          if (finding.fingerprint) dismissedFingerprints.add(finding.fingerprint);
+          await syncUi(activeCtx);
+          activeCtx.ui?.notify?.(`Added ignore rule to ${PROJECT_RULES_REL_PATH} and dismissed finding.`, 'info');
+        } catch (error) {
+          activeCtx.ui?.notify?.(`Failed to update ${PROJECT_RULES_REL_PATH}: ${error?.message || error}`, 'error');
         }
       },
     });

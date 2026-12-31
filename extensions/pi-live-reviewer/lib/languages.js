@@ -1,10 +1,12 @@
 /**
- * Language-specific high-signal bug & security review checklists for
+ * Language & infrastructure high-signal bug & security review checklists for
  * pi-live-reviewer.
  *
- * - Enabled by default for C#/.NET, Rust, TypeScript/JS, PowerShell, Python, and Go.
+ * - Enabled by default for C#/.NET, Rust, TypeScript/JS, PowerShell, Python,
+ *   Go, Docker/CI/IaC, SQL/Migrations, C/C++, and Bash/Shell (10 packs — fits
+ *   within PiChamber's 12-field form limit).
  * - Auto-activated ONLY when the current diff touches matching file extensions
- *   (zero extra tokens when reviewing unrelated file types or when disabled).
+ *   or paths (zero extra tokens when reviewing unrelated file types or disabled).
  * - Focused strictly on real defects, concurrency hazards, resource leaks, and
  *   security vulnerabilities (no style/formatting bikeshedding).
  */
@@ -17,6 +19,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'C# / .NET — async deadlocks, disposal, CancellationToken, injection',
     extensions: Object.freeze(['.cs', '.csx', '.csproj', '.props', '.targets', '.razor', '.cshtml']),
     basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Async & concurrency: flag `async void` (outside UI event handlers), sync-over-async deadlocks (`.Result`/`.Wait()`/`.GetAwaiter().GetResult()`), `lock` held across `await`, and unsynchronized shared mutable state.',
       'DI, resources & cancellation: flag captive dependencies (scoped service captured in a singleton), per-request `new HttpClient()` socket exhaustion, undisposed `IDisposable`/`IAsyncDisposable` handles/streams/timers/semaphores, and dropped `CancellationToken` propagation on async I/O.',
@@ -30,6 +33,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'Rust — unsafe soundness, panics/unwrap, async locks, path/cmd safety',
     extensions: Object.freeze(['.rs']),
     basenames: Object.freeze(['cargo.toml']),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Soundness & panics: scrutinize every `unsafe` block for aliasing, lifetime, or FFI UB, and flag `.unwrap()`/`.expect()` or unchecked slice indexing on untrusted input or fallible I/O paths.',
       'Async & concurrency: flag `std::sync::Mutex`/`RwLock` guards held across `.await`, blocking syscalls/CPU loops inside async tasks without `spawn_blocking`, and lock-ordering deadlocks.',
@@ -43,6 +47,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'TypeScript / JS — XSS/SSRF/injection, promises, trust boundaries, leaks',
     extensions: Object.freeze(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']),
     basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Security & trust boundaries: flag XSS (`innerHTML`/`dangerouslySetInnerHTML`), SSRF (unvalidated URLs, redirects, or private-IP DNS), SQL/command/path-traversal injection, prototype pollution (`__proto__`/`constructor`), missing auth/origin/CSRF checks or non-timing-safe token checks on endpoints, and unvalidated external JSON cast via `as any`.',
       'Async & lifecycle: flag floating/unhandled Promises, shared-state races across `await`, missing `AbortSignal`/timeout propagation, and leaked timers, listeners, streams, or child processes.',
@@ -56,6 +61,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'PowerShell — Invoke-Expression/injection, LiteralPath, error checks, secrets',
     extensions: Object.freeze(['.ps1', '.psm1', '.psd1']),
     basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Injection & path safety: flag `Invoke-Expression` (`iex`), string-interpolated command/SQL execution, `-Path` instead of `-LiteralPath` on arbitrary/user paths (wildcard `[ ]`/`*` traps), and Windows native empty-arg quoting pitfalls.',
       'Error handling & destructive ops: flag missing `$ErrorActionPreference = \'Stop\'` or `Set-StrictMode` in mutating/deploy scripts, unchecked `$LASTEXITCODE` after native executables, and unguarded `Remove-Item -Recurse`/`Move-Item` paths (including junction/symlink traversal risks).',
@@ -69,6 +75,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'Python — eval/pickle/shell injection, mutable defaults, async blocking, leaks',
     extensions: Object.freeze(['.py', '.pyi', '.pyw']),
     basenames: Object.freeze(['pyproject.toml']),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Security & deserialization: flag `eval`/`exec`, `pickle`/`yaml.load` without `SafeLoader`, `subprocess(..., shell=True)` with interpolated inputs, SQL string formatting, SSRF, and path traversal (`os.path.join` with absolute or `..` segments).',
       'Correctness & state: flag mutable default arguments (`def f(x=[])`), bare `except:` swallowing `KeyboardInterrupt`/`SystemExit` or hiding real failures, and late-binding loop closure bugs.',
@@ -82,10 +89,71 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     formLabel: 'Go — goroutine/context leaks, unchecked errors, data races, path/SQL safety',
     extensions: Object.freeze(['.go']),
     basenames: Object.freeze(['go.mod']),
+    pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Concurrency & context: flag goroutine leaks (blocked channels/missing `ctx.Done()` exit), unsynchronized concurrent map/struct access (data races), copying `sync.Mutex` values, and uncancelled `context.WithCancel`/`WithTimeout` or ignored `ctx`.',
       'Errors & resources: flag ignored error returns (`_` on I/O, close-on-write, or `json.Unmarshal`), unclosed `http.Response.Body`/files/rows (`defer` placed before error check or inside tight loops), and `nil` interface/pointer dereferences.',
       'Security & slices: flag SQL/command/path-traversal injection (`filepath.Join` without containment check after `filepath.Clean`), SSRF/missing HTTP client timeouts, and slice aliasing/bounds panics.',
+    ]),
+  }),
+  Object.freeze({
+    id: 'docker',
+    label: 'Docker / CI / IaC',
+    shortLabel: 'Docker/CI',
+    formLabel: 'Docker / CI / IaC — unpinned actions, pull_request_target, root/privileged, secrets',
+    extensions: Object.freeze(['.dockerfile', '.tf', '.tfvars']),
+    basenames: Object.freeze(['dockerfile', 'compose.yml', 'compose.yaml', 'docker-compose.yml', 'docker-compose.yaml']),
+    pathPatterns: Object.freeze([
+      /(?:^|\/)dockerfile\.[a-z0-9._-]+$/i,
+      /(?:^|\/)(?:docker-)?compose\.[a-z0-9._-]+\.ya?ml$/i,
+      /(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i,
+    ]),
+    rules: Object.freeze([
+      'CI supply-chain safety: flag unpinned third-party GitHub Actions (tags instead of full 40-char commit SHAs), `pull_request_target` checking out untrusted PR code, overly broad `permissions` (missing least-privilege `contents: read`), and untrusted `${{ github.event.* }}` interpolation inside `run:` shell scripts.',
+      'Containers & runtime privilege: flag `privileged: true`, host Docker socket mounts (`/var/run/docker.sock`) without isolation, root user execution in production images when a non-root `USER` is feasible, and `curl | sh` without checksum/signature verification.',
+      'IaC & secret leakage: flag hardcoded credentials/tokens or secrets passed via Dockerfile `ARG`/`ENV` (baked into image layers), overly permissive firewall/IAM wildcards (`0.0.0.0/0` on admin ports, `*` admin policies), and unencrypted/public storage defaults.',
+    ]),
+  }),
+  Object.freeze({
+    id: 'sql',
+    label: 'SQL / Migrations',
+    shortLabel: 'SQL',
+    formLabel: 'SQL / Migrations — destructive/locking DDL, missing WHERE/tx, dynamic SQL injection',
+    extensions: Object.freeze(['.sql']),
+    basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
+    rules: Object.freeze([
+      'Destructive & locking DDL: flag unguarded `DROP TABLE`/`TRUNCATE`/`DELETE`/`UPDATE` missing a `WHERE` clause, long-running table-locking `ALTER TABLE` or non-concurrent index builds on large production tables, and irreversible down-migration data loss.',
+      'Transactions & integrity: flag multi-statement migrations missing explicit transaction boundaries or idempotency guards where partial failure corrupts schema state, and missing foreign-key/index coverage on new join or lookup columns.',
+      'Dynamic SQL injection: flag `EXEC`/`EXECUTE`/string-concatenated dynamic SQL inside stored procedures, triggers, or migration scripts without strict parameterization or identifier quoting.',
+    ]),
+  }),
+  Object.freeze({
+    id: 'cpp',
+    label: 'C / C++',
+    shortLabel: 'C/C++',
+    formLabel: 'C / C++ — UB, bounds/use-after-free, integer overflow, RAII/resource leaks',
+    extensions: Object.freeze(['.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx']),
+    basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
+    rules: Object.freeze([
+      'Memory safety & UB: flag out-of-bounds reads/writes, use-after-free, dangling references/pointers (returning pointers to locals, invalidated iterators), uninitialized memory reads, and strict-aliasing or signed-overflow UB.',
+      'Arithmetic & C APIs: flag unchecked integer overflow/truncation in allocation or buffer size calculations, unsafe C string/buffer functions (`strcpy`, `sprintf`, `gets`), format-string vulnerabilities, and unchecked `malloc`/`new`/null-pointer dereferences.',
+      'Ownership & concurrency: flag missing RAII (leaked heap memory, file descriptors, mutexes on early return/exception paths), data races on unsynchronized shared memory, and lock-ordering deadlocks.',
+    ]),
+  }),
+  Object.freeze({
+    id: 'bash',
+    label: 'Bash / Shell',
+    shortLabel: 'Bash',
+    formLabel: 'Bash / Shell — set -euo pipefail, unquoted expansions, unsafe rm -rf, injection',
+    extensions: Object.freeze(['.sh', '.bash', '.zsh']),
+    basenames: Object.freeze([]),
+    pathPatterns: Object.freeze([]),
+    rules: Object.freeze([
+      'Error handling & safety: flag scripts missing `set -euo pipefail` (or equivalent error checks), masked failures inside `local x=$(...)` or pipelines, and predictable temp-file paths instead of `mktemp` + `trap` cleanup.',
+      'Quoting & destructive paths: flag unquoted variable/command expansions (`$var` causing word splitting and globbing), unsafe `rm -rf "$dir/"` where an empty variable targets `/`, and `cd "$dir"` without checking exit status.',
+      'Command injection & secrets: flag `eval` or `sh -c` with untrusted inputs, injecting unescaped variables into `awk`/`sed`/`curl`, and secrets exposed via CLI flags (visible in `ps`) or `set -x` tracing.',
     ]),
   }),
 ]);
@@ -114,8 +182,10 @@ export function extractDiffHeaderPaths(diffText) {
   const paths = [];
   for (const line of String(diffText || '').split(/\r?\n/)) {
     if (!line.startsWith('diff --git ')) continue;
-    const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (match?.[2]) paths.push(match[2].trim());
+    const quoted = /^diff --git "a\/(?:[^"\\]|\\.)+" "b\/((?:[^"\\]|\\.)+)"$/.exec(line);
+    const plain = !quoted ? /^diff --git a\/.+? b\/(.+)$/.exec(line) : null;
+    const target = quoted?.[1] || plain?.[1];
+    if (target) paths.push(target.trim());
   }
   return paths;
 }
@@ -125,7 +195,9 @@ function matchesLanguagePack(filePath, pack) {
   if (!norm) return false;
   const base = norm.slice(norm.lastIndexOf('/') + 1);
   if (pack.basenames.includes(base)) return true;
-  return pack.extensions.some((ext) => base.endsWith(ext));
+  if (pack.extensions.some((ext) => base.endsWith(ext))) return true;
+  if (Array.isArray(pack.pathPatterns) && pack.pathPatterns.some((re) => re.test(norm))) return true;
+  return false;
 }
 
 /**
@@ -195,6 +267,20 @@ export function parseLanguageRuleArgs(argsText, currentRules = DEFAULT_LANGUAGE_
     pwsh: 'powershell',
     py: 'python',
     golang: 'go',
+    dockerfile: 'docker',
+    ci: 'docker',
+    iac: 'docker',
+    terraform: 'docker',
+    tf: 'docker',
+    postgres: 'sql',
+    sqlite: 'sql',
+    migrations: 'sql',
+    c: 'cpp',
+    'c++': 'cpp',
+    cc: 'cpp',
+    sh: 'bash',
+    shell: 'bash',
+    zsh: 'bash',
   };
 
   let changed = false;

@@ -12,6 +12,7 @@ import {
   DEFAULT_MAX_UNTRACKED_FILES,
   capDiffForReview,
   collectWorkspaceDiff,
+  extractDiffHunk,
   isNoisyDiffPath,
   isSensitiveDiffPath,
   parsePorcelainZ,
@@ -32,12 +33,13 @@ import {
   applyPiJsonEvent,
   buildReviewPrompt,
   computeFindingFingerprint,
+  createLiveReviewerMessageRenderer,
   formatCliStatus,
   formatFindingsForCoder,
   parseReviewResponse,
 } from './lib/reviewer.js';
-import { getModelExtensionArgs, resolvePiSpawnSpec, spawnPiChild } from './lib/spawn.js';
-import { createLiveReviewerExtension, extractProvider, suggestReviewerModel } from './index.js';
+import { getModelExtensionArgs, getThinkingArgs, reportChildUsage, resolvePiSpawnSpec, spawnPiChild } from './lib/spawn.js';
+import { buildModelSelectOptions, createLiveReviewerExtension, extractProvider, stripModelOptionLabel, suggestReviewerModel } from './index.js';
 
 function createDeferred() {
   let resolve;
@@ -1020,16 +1022,18 @@ test('Critical-only chat card opens Live Reviewer panel, updates in place on sen
     assert.equal(controls[controls.length - 1].label, 'Live Review (1 warn)');
     assert.equal(controls[controls.length - 1].items.some((i) => i.id === 'send-critical'), false);
 
-    // Run 2: Critical + Warning -> 1 Critical chat card emitted with valid PiChamber v1 schema.
+    // Run 2: Critical + Warning -> 1 Critical chat card emitted with clickable `items` block.
     await fakePi.commands.get('live-review-now').handler('', ctx);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(cards.length, 1);
     const firstCard = cards[0];
     assert.match(firstCard.id, /^[a-z0-9][a-z0-9._-]{0,63}$/);
     assert.match(firstCard.title, /1 Critical finding/);
-    assert.equal(firstCard.component, 'list');
-    assert.equal(firstCard.props.items.length, 1);
-    assert.equal(firstCard.props.items[0].tone, 'error');
+    assert.equal(Array.isArray(firstCard.blocks), true);
+    assert.equal(firstCard.blocks[0].component, 'items');
+    assert.equal(firstCard.blocks[0].props.items.length, 1);
+    assert.equal(firstCard.blocks[0].props.items[0].status.tone, 'error');
+    assert.equal(firstCard.blocks[0].props.items[0].meta, 'export.js:12');
     assert.deepEqual(firstCard.actions[0], { label: 'Open Live Reviewer', open: { panel: 'live-reviewer' }, icon: 'eye' });
     assert.equal(firstCard.actions[1].command, 'live-review-send');
     assert.equal(firstCard.actions[1].args, 'all-critical');
@@ -1082,7 +1086,7 @@ test('Critical-only chat card opens Live Reviewer panel, updates in place on sen
   }
 });
 
-test('language best-practice rules default ON for C#, Rust, TypeScript/JS, PowerShell, Python, Go, inject only for matching diff files, and persist checkbox opt-outs', async () => {
+test('language best-practice rules default ON for all 10 packs (including Docker/CI, SQL, C/C++, Bash), inject only for matching diff files, and persist checkbox opt-outs', async () => {
   // Pure detection + prompt injection checks.
   assert.deepEqual(DEFAULT_LANGUAGE_RULES, {
     csharp: true,
@@ -1091,8 +1095,20 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     powershell: true,
     python: true,
     go: true,
+    docker: true,
+    sql: true,
+    cpp: true,
+    bash: true,
   });
-  assert.equal(formatEnabledLanguageSummary(DEFAULT_LANGUAGE_RULES, { short: true }), 'C#, Rust, TS/JS, PowerShell, Python, Go');
+  assert.equal(
+    formatEnabledLanguageSummary(DEFAULT_LANGUAGE_RULES, { short: true }),
+    'C#, Rust, TS/JS, PowerShell, Python, Go, Docker/CI, SQL, C/C++, Bash',
+  );
+
+  const infraMatch = detectMatchingLanguagePacks({
+    files: ['.github/workflows/release.yml', 'Dockerfile.prod', 'db/001_init.sql', 'src/core.cpp', 'scripts/setup.sh'],
+  });
+  assert.deepEqual(infraMatch.map((p) => p.id), ['docker', 'sql', 'cpp', 'bash']);
 
   const csRs = detectMatchingLanguagePacks({ files: ['src/Worker.cs', 'crates/core/src/lib.rs', 'README.md'] });
   assert.deepEqual(csRs.map((p) => p.id), ['csharp', 'rust']);
@@ -1106,7 +1122,7 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
   // Disabled language produces zero guidance even when files match.
   const disabledPs = detectMatchingLanguagePacks({
     files: ['scripts/Deploy.ps1'],
-    languageRules: { csharp: true, rust: true, typescript: true, powershell: false, python: true, go: true },
+    languageRules: { ...DEFAULT_LANGUAGE_RULES, powershell: false },
   });
   assert.deepEqual(disabledPs, []);
 
@@ -1114,7 +1130,7 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
   const mdPrompt = buildReviewPrompt({ diffText: '+hello docs', includedFiles: ['README.md', 'config.yaml'] });
   assert.doesNotMatch(mdPrompt, /Language-specific best-practice checks/);
 
-  // Matching C# + PowerShell diff injects ONLY C# and PowerShell checklists (not Rust/TS/Python/Go).
+  // Matching C# + PowerShell diff injects ONLY C# and PowerShell checklists.
   const mixedPrompt = buildReviewPrompt({
     diffText: 'diff --git a/App.cs b/App.cs\n+async void Run() {}',
     includedFiles: ['App.cs', 'Deploy.ps1'],
@@ -1122,14 +1138,23 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
   assert.match(mixedPrompt, /\[C# \/ \.NET\]/);
   assert.match(mixedPrompt, /\[PowerShell\]/);
   assert.doesNotMatch(mixedPrompt, /\[Rust\]/);
-  assert.doesNotMatch(mixedPrompt, /\[TypeScript \/ JS\]/);
-  assert.doesNotMatch(mixedPrompt, /\[Python\]/);
-  assert.doesNotMatch(mixedPrompt, /\[Go\]/);
+  assert.doesNotMatch(mixedPrompt, /\[Docker \/ CI \/ IaC\]/);
 
-  // Inline CLI rule parsing supports aliases and rejects invalid values.
-  const parsedCli = parseLanguageRuleArgs('c#=off ps1=off py=off golang=on rust=on', DEFAULT_LANGUAGE_RULES);
+  // Inline CLI rule parsing supports aliases for all 10 packs and rejects invalid values.
+  const parsedCli = parseLanguageRuleArgs('c#=off ps1=off py=off iac=off c++=off sh=off sqlite=off', DEFAULT_LANGUAGE_RULES);
   assert.equal(parsedCli.error, undefined);
-  assert.deepEqual(parsedCli.updated, { csharp: false, rust: true, typescript: true, powershell: false, python: false, go: true });
+  assert.deepEqual(parsedCli.updated, {
+    csharp: false,
+    rust: true,
+    typescript: true,
+    powershell: false,
+    python: false,
+    go: true,
+    docker: false,
+    sql: false,
+    cpp: false,
+    bash: false,
+  });
   assert.ok(parseLanguageRuleArgs('unknown=off', DEFAULT_LANGUAGE_RULES).error);
 
   // Full extension flow: Review rules form, persistence across restart without freezing auto-picked model, and prompt gating.
@@ -1147,8 +1172,18 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     form: async (_ctx, title, fields) => {
       assert.match(title, /Language Rules/);
       rulesFormFields = fields;
-      // Uncheck C# and PowerShell, keep Rust, TS/JS, Python, Go checked.
-      return { csharp: 'false', rust: 'true', typescript: 'true', powershell: 'false', python: 'true', go: 'true' };
+      return {
+        csharp: 'false',
+        rust: 'true',
+        typescript: 'true',
+        powershell: 'false',
+        python: 'true',
+        go: 'true',
+        docker: 'true',
+        sql: 'true',
+        cpp: 'true',
+        bash: 'true',
+      };
     },
   };
 
@@ -1200,9 +1235,10 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     await fakePi.emit('session_start', {}, ctx);
     assert.ok(controls[0].items.some((i) => i.id === 'rules' && i.command === 'live-review-rules'));
 
-    // Open Review rules dialog via /live-review-rules -> all 6 checkboxes default to 'true'.
+    // Open Review rules dialog via /live-review-rules -> all 10 checkboxes default to 'true' (<= 12 form limit).
     await fakePi.commands.get('live-review-rules').handler('', ctx);
     assert.equal(rulesFormFields.length, LANGUAGE_RULE_PACKS.length);
+    assert.ok(rulesFormFields.length <= 12);
     for (const f of rulesFormFields) {
       assert.equal(f.type, 'checkbox');
       assert.equal(f.initial, 'true');
@@ -1212,7 +1248,18 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     // Persisted config saved unchecked C#/PowerShell WITHOUT freezing the auto-picked reviewerModel!
     const savedOnDisk = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
     assert.equal(savedOnDisk.reviewerModel, '');
-    assert.deepEqual(savedOnDisk.languageRules, { csharp: false, rust: true, typescript: true, powershell: false, python: true, go: true });
+    assert.deepEqual(savedOnDisk.languageRules, {
+      csharp: false,
+      rust: true,
+      typescript: true,
+      powershell: false,
+      python: true,
+      go: true,
+      docker: true,
+      sql: true,
+      cpp: true,
+      bash: true,
+    });
 
     // Review runs against C# + Rust diff -> prompt contains ONLY Rust (C# was unchecked!).
     await fakePi.commands.get('live-review-now').handler('', ctx);
@@ -1223,7 +1270,7 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     assert.doesNotMatch(promptsSeen[0], /Project-specific review rules/);
     assert.equal(panels[panels.length - 1].body.data.hasProjectRules, false);
     assert.deepEqual(panels[panels.length - 1].body.data.lastMatchedLanguages, ['Rust']);
-    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go');
+    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go, Docker/CI, SQL, C/C++, Bash');
 
     // Optional repo-local .pi/live-reviewer-rules.md is auto-loaded and capped cleanly when present!
     await fs.mkdir(path.join(tmpDir, '.pi'), { recursive: true });
@@ -1243,7 +1290,7 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     const fakePi2 = createFakePi();
     createLiveReviewerExtension({ configPath: cfgPath })(fakePi2);
     await fakePi2.emit('session_start', {}, ctx);
-    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go');
+    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go, Docker/CI, SQL, C/C++, Bash');
     assert.equal(panels[panels.length - 1].body.data.reviewerModel, 'provider-b/reviewer');
   } finally {
     globalThis.pichamber = savedPiChamber;
@@ -1546,6 +1593,216 @@ test('applyPiJsonEvent accumulates multi-turn usage for read_only_tools and pres
     await fakePi.commands.get('live-review-now').handler('', ctx);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(reviewerCalls, 2);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supports staged & Pre-PR branch scopes, diff hunk extraction, model dropdown + thinking, delta/resolved tracking, draft/suppress, tool telemetry, message renderer, and usage reporting', async () => {
+  // 1. Real git staged & branch scopes + hunk extraction.
+  const execFileAsync = promisify(execFile);
+  const git = (cwd, args) => execFileAsync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-scopes-'));
+  try {
+    await git(repoDir, ['init', '-b', 'main']);
+    await git(repoDir, ['config', 'user.name', 'Test User']);
+    await git(repoDir, ['config', 'user.email', 'test@example.invalid']);
+    await git(repoDir, ['config', 'commit.gpgsign', 'false']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    await fs.writeFile(path.join(repoDir, 'app.js'), 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'utf8');
+    await git(repoDir, ['add', 'app.js']);
+    await git(repoDir, ['commit', '-m', 'base']);
+
+    await git(repoDir, ['checkout', '-b', 'feat/pre-pr']);
+    await fs.writeFile(path.join(repoDir, 'app.js'), 'const a = 1;\nconst b = eval(input);\nconst c = 3;\n', 'utf8');
+    await git(repoDir, ['add', 'app.js']);
+    await git(repoDir, ['commit', '-m', 'branch change']);
+
+    // Add staged and unstaged changes separately.
+    await fs.writeFile(path.join(repoDir, 'staged.js'), 'export const s = 1;\n', 'utf8');
+    await git(repoDir, ['add', 'staged.js']);
+    await fs.writeFile(path.join(repoDir, 'unstaged.js'), 'export const u = 1;\n', 'utf8');
+
+    const stagedDiff = await collectWorkspaceDiff({ cwd: repoDir, scope: 'staged' });
+    assert.deepEqual(stagedDiff.includedFiles, ['staged.js']);
+    assert.equal(stagedDiff.scope, 'staged');
+
+    const branchDiff = await collectWorkspaceDiff({ cwd: repoDir, scope: 'branch' });
+    assert.equal(branchDiff.scope, 'branch');
+    assert.equal(branchDiff.baseRef, 'main');
+    assert.deepEqual(branchDiff.includedFiles, ['app.js']);
+    const hunk = extractDiffHunk(branchDiff.diffText, 'app.js', 2);
+    assert.match(hunk, /@@ /);
+    assert.match(hunk, /\+const b = eval\(input\);/);
+
+    const branchPrompt = buildReviewPrompt({ diffText: branchDiff.diffText, scope: 'branch', baseRef: 'main' });
+    assert.match(branchPrompt, /Pre-PR/i);
+  } finally {
+    await fs.rm(repoDir, { recursive: true, force: true });
+  }
+
+  // 2. Model dropdown prioritization + thinking args + tool telemetry + message renderer + usage reporting.
+  assert.deepEqual(getThinkingArgs('high'), ['--thinking', 'high']);
+  assert.deepEqual(getThinkingArgs('default'), []);
+  const selectInfo = buildModelSelectOptions({
+    model: { provider: 'gpu-a', id: 'coder' },
+    modelRegistry: {
+      getAvailable: () => [
+        { provider: 'gpu-a', id: 'coder' },
+        { provider: 'gpu-b', id: 'rev' },
+      ],
+    },
+  }, 'gpu-b/rev');
+  assert.equal(selectInfo.options[0], 'gpu-b/rev (separate provider)');
+  assert.equal(stripModelOptionLabel(selectInfo.options[0]), 'gpu-b/rev');
+
+  const toolState = { text: '', error: '', ttftMs: null, inputTokens: 0, outputTokens: 0, totalTokens: 0, toolCallCount: 0, currentTool: '', steps: [] };
+  applyPiJsonEvent(toolState, JSON.stringify({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'read', args: { path: 'app.js' } }), 20);
+  assert.equal(toolState.currentTool, 'read app.js');
+  applyPiJsonEvent(toolState, JSON.stringify({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'read', isError: false, durationMs: 12 }), 32);
+  assert.equal(toolState.steps[0].state, 'done');
+  assert.equal(toolState.currentTool, '');
+
+  const renderer = createLiveReviewerMessageRenderer();
+  const comp = renderer({
+    content: '[Live Reviewer]\n- [CRITICAL] app.js:2 — eval injection',
+    details: { autoSent: true, reviewerModel: 'gpu-b/rev', findingIds: ['f1'] },
+  }, { expanded: true });
+  const renderedLines = comp.render(80);
+  assert.match(renderedLines[0], /Auto-flagged Critical/);
+  assert.ok(renderedLines.some((l) => l.includes('eval injection')));
+
+  // 3. Extension flow: delta/resolved, /live-review-draft, /live-review-suppress, message renderer registration, usage append.
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-v11-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const panels = [];
+  const usages = [];
+  const renderers = new Map();
+  let editorText = '';
+  const emittedEvents = [];
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async (_ctx, p) => { panels.push(p); },
+    card: async () => {},
+  };
+
+  try {
+    const fakePi = createFakePi();
+    fakePi.registerMessageRenderer = (type, fn) => renderers.set(type, fn);
+    fakePi.appendUsage = (entry) => usages.push(entry);
+    fakePi.events = {
+      emit: (ch, data) => emittedEvents.push({ ch, data }),
+      on: () => () => {},
+    };
+
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'coder' },
+          { provider: 'gpu-b', id: 'rev' },
+        ],
+      },
+      isIdle: () => true,
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        setEditorText: (t) => { editorText = t; },
+        confirm: async () => true,
+      },
+    };
+
+    let runNo = 0;
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      collectDiff: async ({ scope }) => ({
+        diffText: `diff --git a/app.js b/app.js\n@@ -1,2 +1,2 @@\n const a = 1;\n+const b = eval(x_${++runNo});`,
+        diffHash: `h-${runNo}`,
+        includedFiles: ['app.js'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 80,
+        totalRawBytes: 80,
+        isGitRepo: true,
+        branch: 'feat/test',
+        baseRef: scope === 'branch' ? 'main' : '',
+        scope,
+        gitRoot: tmpDir,
+      }),
+      runReviewer: async () => ({
+        text: JSON.stringify(runNo === 1
+          ? {
+            summary: 'Two warnings',
+            findings: [
+              { severity: 'warning', file: 'app.js', line: 2, title: 'Issue A', detail: 'D1', fix: 'F1' },
+              { severity: 'warning', file: 'app.js', line: 2, title: 'Issue B', detail: 'D2', fix: 'F2' },
+            ],
+          }
+          : {
+            summary: 'One persisting',
+            findings: [
+              { severity: 'warning', file: 'app.js', line: 2, title: 'Issue A', detail: 'D1', fix: 'F1' },
+            ],
+          }),
+        durationMs: 50,
+        ttftMs: 10,
+        inputTokens: 100,
+        outputTokens: 25,
+        totalTokens: 125,
+        tokPerSec: 100,
+      }),
+    });
+
+    ext(fakePi);
+    assert.equal(renderers.has('pi-live-reviewer'), true);
+    await fakePi.emit('session_start', {}, ctx);
+    assert.ok(emittedEvents.some((e) => e.ch === 'pi-live-reviewer:model' && e.data.reviewerModel === 'gpu-b/rev'));
+
+    // Run 1 (Pre-PR branch): finds Issue A & B, reports usage, attaches hunk.
+    await fakePi.commands.get('live-review-branch').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(usages.length, 1);
+    assert.equal(usages[0].kind, 'live-reviewer');
+    assert.equal(usages[0].usage.totalTokens, 125);
+    const r1Data = panels[panels.length - 1].body.data;
+    assert.equal(r1Data.scope, 'branch');
+    assert.equal(r1Data.findings[0].delta, 'new');
+    assert.match(r1Data.findings[0].hunk, /eval\(x_1\)/);
+
+    // Run 2: Issue A is persisting (`Still open`), Issue B is in `resolvedSinceLastReview`!
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    const r2Data = panels[panels.length - 1].body.data;
+    assert.equal(r2Data.findings[0].delta, 'persisting');
+    assert.equal(r2Data.resolvedSinceLastReview.length, 1);
+    assert.equal(r2Data.resolvedSinceLastReview[0].title, 'Issue B');
+
+    // Draft into composer via /live-review-draft.
+    const findingId = r2Data.findings[0].id;
+    await fakePi.commands.get('live-review-draft').handler(findingId, ctx);
+    assert.match(editorText, /Issue A/);
+
+    // Suppress in .pi/live-reviewer-rules.md via /live-review-suppress.
+    await fakePi.commands.get('live-review-suppress').handler(findingId, ctx);
+    const rulesFile = await fs.readFile(path.join(tmpDir, '.pi', 'live-reviewer-rules.md'), 'utf8');
+    assert.match(rulesFile, /- Ignore: Issue A in `app\.js`/);
+
+    // Verify reportChildUsage fallback on ctx.sessionManager.appendUsage too.
+    const smUsages = [];
+    assert.equal(reportChildUsage({}, { sessionManager: { appendUsage: (...args) => smUsages.push(args) } }, {
+      kind: 'test-kind',
+      modelSpec: 'prov/mod',
+      inputTokens: 10,
+      outputTokens: 5,
+    }), true);
+    assert.equal(smUsages.length, 1);
+    assert.equal(smUsages[0][0], 'test-kind');
+    assert.equal(smUsages[0][1], 'prov');
+    assert.equal(smUsages[0][2], 'mod');
   } finally {
     globalThis.pichamber = savedPiChamber;
     await fs.rm(tmpDir, { recursive: true, force: true });

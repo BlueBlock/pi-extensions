@@ -3,20 +3,22 @@
  * temporary detached git worktrees for PiChamber and plain Pi CLI.
  *
  * - Zero default prompt token overhead (no LLM tools, no system-prompt hooks).
- * - Runs two full-tool coding models (`pi --mode json -p --no-session --no-extensions`)
- *   against the same task in isolated temp worktrees under `os.tmpdir()/pi-bakeoff`.
- * - Auto-selects Parallel when the two models use separate providers, and
- *   Sequential when they share a provider (avoiding single-GPU VRAM thrashing).
- * - Guarantees temp worktree & Windows process-tree cleanup on Apply, Discard,
- *   Cancel, Timeout, and `session_shutdown`.
- * - Registers active runs with PiChamber's session liveness registry
- *   (`Symbol.for('@agegr/pi-web/session-liveness/v1')`).
+ * - Supports dependency junction/symlink bootstrap (`link-deps`), `.pi/bakeoff.json`,
+ *   dirty working-tree snapshots (`git stash create`), same-model `--thinking`
+ *   bakeoffs, per-file diff tabs, list-then-detail (`a`/`b`), Judge A vs B,
+ *   Capture Winner as ADR (`pi.events`), persisted chat summary cards, dead-PID
+ *   orphan worktree cleanup, and `reportChildUsage`.
  */
 
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   applyBakeoffJsonEvent,
   buildBakeoffPrompt,
+  buildJudgePrompt,
+  buildWinnerAdrPayload,
   createContenderState,
   extractProvider,
   finalizeContenderMetrics,
@@ -25,21 +27,36 @@ import {
   slugifyTask,
 } from './lib/bakeoff.js';
 import { BAKEOFF_PANEL_HTML, compactBakeoffPanelData } from './lib/panel-html.js';
-import { CHILD_RECURSION_ENV_KEY, getModelExtensionArgs, killProcessTree, runShellVerify, spawnPiChild } from './lib/spawn.js';
+import {
+  CHILD_RECURSION_ENV_KEY,
+  VALID_THINKING_LEVELS,
+  getModelExtensionArgs,
+  getThinkingArgs,
+  killProcessTree,
+  normalizeThinkingLevel,
+  reportChildUsage,
+  runShellVerify,
+  spawnPiChild,
+} from './lib/spawn.js';
 import {
   applyWinnerAsBranch,
   applyWinnerAsPatch,
+  bootstrapWorktreeDeps,
   captureWorktreeDiff,
+  createDirtySnapshotCommit,
   createTempWorktree,
   evaluateRepoReadiness,
   inspectGitRepo,
+  loadBakeoffProjectConfig,
   removeWorktreeSafe,
+  sweepOrphanWorktrees,
 } from './lib/worktree.js';
 
 export const PANEL_ID = 'worktree-bakeoff';
 export const STATUS_KEY = 'worktree-bakeoff';
 export const DEFAULT_CONTENDER_TIMEOUT_SEC = 300;
 export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
+export const DEFAULT_JUDGE_TIMEOUT_MS = 120_000;
 
 function getPiChamber() {
   const api = globalThis.pichamber;
@@ -53,8 +70,7 @@ function getActiveModelSpec(ctx) {
   return String(m.id || '');
 }
 
-function suggestSecondModel(ctx, primarySpec) {
-  const primaryProvider = extractProvider(primarySpec);
+function collectAvailableModels(ctx) {
   const candidates = [];
   try {
     const list = typeof ctx?.modelRegistry?.getAvailable === 'function'
@@ -70,19 +86,37 @@ function suggestSecondModel(ctx, primarySpec) {
       if (m?.provider && m?.id) candidates.push(`${m.provider}/${m.id}`);
     }
   }
-  const unique = [...new Set(candidates)];
+  return [...new Set(candidates)];
+}
+
+function suggestSecondModel(ctx, primarySpec) {
+  const primaryProvider = extractProvider(primarySpec);
+  const unique = collectAvailableModels(ctx);
   return unique.find((s) => {
     const p = extractProvider(s);
     return s !== primarySpec && p && primaryProvider && p !== primaryProvider;
   }) || unique.find((s) => s !== primarySpec) || '';
 }
 
+async function readSavedReviewerModelFallback() {
+  try {
+    const agentDir = String(process.env.PI_CODING_AGENT_DIR || '').trim() || path.join(os.homedir(), '.pi', 'agent');
+    const raw = await fs.readFile(path.join(agentDir, 'live-reviewer-config.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.reviewerModel === 'string' ? parsed.reviewerModel.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function defaultRunContenderAgent({
   model,
+  thinking = 'default',
   prompt,
   cwd,
   signal,
   timeoutMs,
+  noTools = false,
   onEvent,
   onChild = () => {},
 }) {
@@ -94,6 +128,8 @@ function defaultRunContenderAgent({
       '--no-session',
       '--no-extensions',
       ...getModelExtensionArgs(model),
+      ...getThinkingArgs(thinking),
+      ...(noTools ? ['--no-tools', '--no-skills', '--no-mcp', '--no-prompt-templates'] : []),
       '--model', model,
     ];
 
@@ -193,27 +229,41 @@ async function confirmAction(ctx, title, message) {
 export function createWorktreeBakeoffExtension({
   gitOps = {
     inspectGitRepo,
+    loadBakeoffProjectConfig,
+    createDirtySnapshotCommit,
     createTempWorktree,
+    bootstrapWorktreeDeps,
     captureWorktreeDiff,
     applyWinnerAsBranch,
     applyWinnerAsPatch,
     removeWorktreeSafe,
+    sweepOrphanWorktrees,
   },
   runContenderAgent = defaultRunContenderAgent,
   runVerify = runShellVerify,
   verifyTimeoutMs = DEFAULT_VERIFY_TIMEOUT_MS,
+  judgeTimeoutMs = DEFAULT_JUDGE_TIMEOUT_MS,
   panelThrottleMs = 200,
 } = {}) {
   return function worktreeBakeoffExtension(pi) {
     if (process.env[CHILD_RECURSION_ENV_KEY] === '1') return;
+
     let activeCtx = null;
     let sessionGen = 0;
     let releaseLiveness = () => {};
     let panelMounted = false;
     let currentRun = null;
     let activeAbort = null;
+    let judgeAbort = null;
+    let knownReviewerModel = '';
     const liveChildren = new Set();
     let syncTimer = null;
+
+    try {
+      pi?.events?.on?.('pi-live-reviewer:model', (payload) => {
+        if (payload?.reviewerModel) knownReviewerModel = String(payload.reviewerModel).trim();
+      });
+    } catch {}
 
     const clearSyncTimer = () => {
       if (syncTimer) {
@@ -222,12 +272,68 @@ export function createWorktreeBakeoffExtension({
       }
     };
 
+    const publishSummaryCard = async (ctx, run) => {
+      const pichamber = getPiChamber();
+      if (!pichamber?.card || !run) return;
+      const items = (run.contenders || []).map((c) => {
+        const diffMeta = c.diff?.hasChanges
+          ? `${c.diff.files.length}f +${c.diff.insertions}/-${c.diff.deletions}`
+          : 'no diff';
+        const verifyStr = c.verify?.status && c.verify.status !== 'skipped'
+          ? ` · verify:${c.verify.status}`
+          : '';
+        const statusState = c.status === 'done'
+          ? 'done'
+          : (c.status === 'failed' || c.status === 'timeout' ? 'failed' : (c.status === 'cancelled' ? 'stopped' : 'working'));
+        const tone = c.verify?.status === 'passed'
+          ? 'success'
+          : (c.status === 'failed' || c.status === 'timeout' || c.verify?.status === 'failed' ? 'error' : 'info');
+        return {
+          id: c.slot,
+          title: `${c.label}: ${c.model}${c.thinking && c.thinking !== 'default' ? ` (${c.thinking})` : ''}`.slice(0, 80),
+          description: (c.error || `${diffMeta}${verifyStr} · ${(c.totalMs / 1000).toFixed(1)}s · ${c.toolCallCount} tools`).slice(0, 200),
+          meta: diffMeta.slice(0, 40),
+          status: {
+            label: (c.verify?.status && c.verify.status !== 'skipped' ? `${c.status}/${c.verify.status}` : c.status).slice(0, 24),
+            tone,
+            state: statusState,
+          },
+        };
+      });
+
+      const titlePrefix = run.outcomeNotice
+        ? `Bakeoff: ${run.slug}`
+        : `Bakeoff (${run.status}): ${run.slug}`;
+
+      const cardPayload = {
+        id: `bakeoff-${String(run.runId || 'run').toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`.slice(0, 64),
+        title: titlePrefix.slice(0, 80),
+        blocks: [
+          { component: 'items', props: { layout: 'list', items } },
+          ...(run.outcomeNotice
+            ? [{ component: 'kv', props: { rows: [{ label: 'Outcome', value: run.outcomeNotice.slice(0, 200), tone: run.outcomeTone === 'success' ? 'success' : (run.outcomeTone === 'error' ? 'error' : 'info') }] } }]
+            : []),
+        ],
+        actions: [
+          { label: 'Open Bakeoff', open: { panel: PANEL_ID }, icon: 'git-branch' },
+          ...(run.status === 'done'
+            ? [{ label: 'Judge A vs B', command: 'bakeoff-judge', variant: 'outline' }]
+            : []),
+        ],
+      };
+
+      try {
+        await pichamber.card(ctx, cardPayload);
+      } catch {
+        // Non-fatal in minimal hosts.
+      }
+    };
+
     const syncPanelNow = async (ctx, { initial = false } = {}) => {
       clearSyncTimer();
       const targetCtx = ctx || activeCtx;
       if (!targetCtx) return;
 
-      // Keep CLI status line updated while active.
       try {
         if (currentRun && currentRun.status === 'running') {
           const working = currentRun.contenders.filter((c) => c.status === 'working' || c.status === 'verifying').length;
@@ -287,10 +393,10 @@ export function createWorktreeBakeoffExtension({
       if (typeof syncTimer.unref === 'function') syncTimer.unref();
     };
 
-    const killAllChildren = async () => {
-      const toKill = [...liveChildren];
+    const killAllChildren = async (snapshot = []) => {
+      const toKill = new Set([...snapshot, ...liveChildren]);
       liveChildren.clear();
-      await Promise.all(toKill.map((ch) => killProcessTree(ch)));
+      await Promise.all([...toKill].map((ch) => killProcessTree(ch)));
     };
 
     const cleanupContenderWorktree = async (run, contender) => {
@@ -298,24 +404,29 @@ export function createWorktreeBakeoffExtension({
       const wtPath = contender.worktreePath;
       contender.worktreeActive = false;
       try {
-        await gitOps.removeWorktreeSafe(run.repoRoot, wtPath);
+        await gitOps.removeWorktreeSafe(run.repoRoot, wtPath, { linkedDeps: contender.linkedDeps || [] });
       } catch {
         // Best effort; worktreeActive already marked false.
       }
     };
 
-    const cleanupAllWorktrees = async (run = currentRun) => {
+    const cleanupAllWorktrees = async (run = currentRun, childrenSnapshot = []) => {
       if (!run) return;
-      await killAllChildren();
+      await killAllChildren(childrenSnapshot);
       await Promise.all((run.contenders || []).map((c) => cleanupContenderWorktree(run, c)));
     };
 
     const cancelActiveRace = async (reason = 'Cancelled') => {
+      const snapshot = [...liveChildren];
       if (activeAbort) {
         try { activeAbort.abort(new Error(reason)); } catch {}
         activeAbort = null;
       }
-      await cleanupAllWorktrees(currentRun);
+      if (judgeAbort) {
+        try { judgeAbort.abort(new Error(reason)); } catch {}
+        judgeAbort = null;
+      }
+      await cleanupAllWorktrees(currentRun, snapshot);
       if (currentRun && currentRun.status === 'running') {
         currentRun.status = 'cancelled';
         currentRun.outcomeNotice = `${reason}. All temporary worktrees removed.`;
@@ -328,6 +439,26 @@ export function createWorktreeBakeoffExtension({
       }
     };
 
+    const resolveJudgeModel = async (ctx, run) => {
+      try {
+        pi?.events?.emit?.('pi-live-reviewer:query-model', {
+          respond: (info) => {
+            if (info?.reviewerModel) knownReviewerModel = String(info.reviewerModel).trim();
+          },
+        });
+      } catch {}
+      if (knownReviewerModel) return knownReviewerModel;
+
+      const savedRev = await readSavedReviewerModelFallback();
+      if (savedRev) return savedRev;
+
+      const used = new Set((run?.contenders || []).map((c) => c.model));
+      const available = collectAvailableModels(ctx);
+      const third = available.find((m) => !used.has(m));
+      if (third) return third;
+      return getActiveModelSpec(ctx) || run?.contenders?.[0]?.model || '';
+    };
+
     const runSingleContender = async (run, contender, { prompt, signal, timeoutMs, ctx }) => {
       if (signal.aborted) {
         contender.status = 'cancelled';
@@ -338,9 +469,26 @@ export function createWorktreeBakeoffExtension({
       contender.status = 'working';
       await syncPanelNow(ctx);
 
+      // Optional project setupCmd before agent starts (only when confirmed by user).
+      if (run.setupCmd && !signal.aborted) {
+        let setupChild = null;
+        await runVerify({
+          command: run.setupCmd,
+          cwd: contender.worktreePath,
+          signal,
+          timeoutMs: verifyTimeoutMs,
+          onChild: (ch) => {
+            if (setupChild) liveChildren.delete(setupChild);
+            setupChild = ch;
+            if (ch) liveChildren.add(ch);
+          },
+        });
+      }
+
       let trackedChild = null;
       const outcome = await runContenderAgent({
         model: contender.model,
+        thinking: contender.thinking,
         prompt,
         cwd: contender.worktreePath,
         signal,
@@ -358,6 +506,14 @@ export function createWorktreeBakeoffExtension({
       });
 
       finalizeContenderMetrics(contender, outcome.totalMs || (Date.now() - startedAt));
+      reportChildUsage(pi, ctx, {
+        kind: 'worktree-bakeoff',
+        modelSpec: contender.model,
+        inputTokens: contender.inputTokens,
+        outputTokens: contender.outputTokens,
+        totalTokens: contender.totalTokens,
+        note: `slot=${contender.slot}`,
+      });
 
       if (outcome.status === 'cancelled' || signal.aborted) {
         contender.status = 'cancelled';
@@ -370,11 +526,11 @@ export function createWorktreeBakeoffExtension({
       if (outcome.status === 'timeout') {
         contender.status = 'timeout';
         contender.error = outcome.error || 'Timed out';
-        // Capture any partial diff before enforcing guaranteed worktree removal on timeout.
         try {
           contender.diff = await gitOps.captureWorktreeDiff({
             wtPath: contender.worktreePath,
             baseCommit: run.baseCommit,
+            linkedDeps: contender.linkedDeps || [],
           });
         } catch {}
         await cleanupContenderWorktree(run, contender);
@@ -389,6 +545,7 @@ export function createWorktreeBakeoffExtension({
           contender.diff = await gitOps.captureWorktreeDiff({
             wtPath: contender.worktreePath,
             baseCommit: run.baseCommit,
+            linkedDeps: contender.linkedDeps || [],
           });
         } catch {}
         if (!contender.diff?.hasChanges) {
@@ -398,7 +555,6 @@ export function createWorktreeBakeoffExtension({
         return;
       }
 
-      // Optional verification/test command inside the isolated worktree.
       if (run.verifyCmd && !signal.aborted) {
         contender.status = 'verifying';
         await syncPanelNow(ctx);
@@ -427,13 +583,13 @@ export function createWorktreeBakeoffExtension({
         contender.diff = await gitOps.captureWorktreeDiff({
           wtPath: contender.worktreePath,
           baseCommit: run.baseCommit,
+          linkedDeps: contender.linkedDeps || [],
         });
       } catch (err) {
         contender.error = `Diff capture failed: ${err?.message || err}`;
       }
 
       contender.status = 'done';
-      // If a finished contender made zero file changes, clean up its empty worktree right away.
       if (!contender.diff?.hasChanges) {
         await cleanupContenderWorktree(run, contender);
       }
@@ -464,16 +620,40 @@ export function createWorktreeBakeoffExtension({
         return;
       }
 
+      let effectiveBaseCommit = repo.baseCommit;
+      let usedDirtySnapshot = false;
+      const pichamber = getPiChamber();
+
       if (readiness.needsConfirm) {
-        const proceedDirty = await confirmAction(
-          targetCtx,
-          'Dirty working tree detected',
-          `${readiness.message}\n\nProceed using clean HEAD snapshots for both worktrees?`,
-        );
-        if (!proceedDirty) return;
+        if (typeof pichamber?.choose === 'function') {
+          const picked = await pichamber.choose(
+            targetCtx,
+            'Dirty working tree detected',
+            [
+              { id: 'snapshot', label: 'Include uncommitted edits as base', description: 'Branch worktrees from anonymous git stash create snapshot (working tree untouched)' },
+              { id: 'head', label: 'Use clean HEAD', description: 'Ignore uncommitted edits and branch from HEAD' },
+              { id: 'cancel', label: 'Cancel', description: 'Do not start bakeoff' },
+            ],
+            { message: readiness.message },
+          );
+          if (!picked || picked.id === 'cancel') return;
+          if (picked.id === 'snapshot' && typeof gitOps.createDirtySnapshotCommit === 'function') {
+            const snap = await gitOps.createDirtySnapshotCommit(repo.repoRoot);
+            if (snap?.commitSha) {
+              effectiveBaseCommit = snap.commitSha;
+              usedDirtySnapshot = true;
+            }
+          }
+        } else {
+          const proceedDirty = await confirmAction(
+            targetCtx,
+            'Dirty working tree detected',
+            `${readiness.message}\n\nProceed using clean HEAD snapshots for both worktrees?`,
+          );
+          if (!proceedDirty) return;
+        }
       }
 
-      // If previous bakeoff worktrees are still live, confirm and clean them up before starting a new run.
       if (currentRun && currentRun.contenders.some((c) => c.worktreeActive)) {
         const discardPrev = await confirmAction(
           targetCtx,
@@ -484,31 +664,51 @@ export function createWorktreeBakeoffExtension({
         await cleanupAllWorktrees(currentRun);
       }
 
-      const pichamber = getPiChamber();
-      const defaultA = getActiveModelSpec(targetCtx);
-      const defaultB = suggestSecondModel(targetCtx, defaultA);
+      const projectCfg = typeof gitOps.loadBakeoffProjectConfig === 'function'
+        ? await gitOps.loadBakeoffProjectConfig(repo.repoRoot)
+        : {};
+      const availableModels = collectAvailableModels(targetCtx);
+      const defaultA = getActiveModelSpec(targetCtx) || availableModels[0] || '';
+      const defaultB = suggestSecondModel(targetCtx, defaultA) || defaultA;
 
       let modelA = '';
       let modelB = '';
+      let thinkingA = 'default';
+      let thinkingB = 'default';
       let task = String(initialTask || '').trim();
-      let verifyCmd = '';
+      let verifyCmd = projectCfg.verifyCmd || '';
+      let setupCmd = projectCfg.setupCmd || '';
+      let bootstrapMode = projectCfg.bootstrap || 'none';
       let executionMode = 'auto';
       let timeoutSec = DEFAULT_CONTENDER_TIMEOUT_SEC;
 
       if (pichamber?.form) {
+        const modelAField = availableModels.length > 0
+          ? { id: 'modelA', label: 'Model A', type: 'select', options: availableModels, required: true, initial: availableModels.includes(defaultA) ? defaultA : availableModels[0] }
+          : { id: 'modelA', label: 'Model A (provider/model-id)', type: 'text', required: true, placeholder: 'provider-a/model-1', initial: defaultA };
+        const modelBField = availableModels.length > 0
+          ? { id: 'modelB', label: 'Model B', type: 'select', options: availableModels, required: true, initial: availableModels.includes(defaultB) ? defaultB : availableModels[0] }
+          : { id: 'modelB', label: 'Model B (provider/model-id)', type: 'text', required: true, placeholder: 'provider-b/model-2', initial: defaultB };
+
         const values = await pichamber.form(targetCtx, 'Worktree Bakeoff', [
-          { id: 'modelA', label: 'Model A (provider/model-id)', type: 'text', required: true, placeholder: 'provider-a/model-1', initial: defaultA },
-          { id: 'modelB', label: 'Model B (provider/model-id)', type: 'text', required: true, placeholder: 'provider-b/model-2', initial: defaultB },
+          modelAField,
+          modelBField,
+          { id: 'thinkingA', label: 'Model A thinking (--thinking)', type: 'select', options: [...VALID_THINKING_LEVELS], initial: 'default' },
+          { id: 'thinkingB', label: 'Model B thinking (--thinking)', type: 'select', options: [...VALID_THINKING_LEVELS], initial: 'default' },
           { id: 'task', label: 'Coding task prompt', type: 'textarea', required: true, initial: task },
-          { id: 'verifyCmd', label: 'Optional test/verify command (run in each worktree)', type: 'text', placeholder: 'e.g. npm test or node --test' },
-          { id: 'executionMode', label: 'Execution mode (auto = parallel on different providers, sequential on same)', type: 'select', options: ['auto', 'parallel', 'sequential'], initial: 'auto' },
+          { id: 'verifyCmd', label: 'Optional test/verify command (run in each worktree)', type: 'text', placeholder: 'e.g. npm test or node --test', initial: verifyCmd },
+          { id: 'bootstrap', label: 'Bootstrap worktree deps (link node_modules/.venv)', type: 'select', options: ['none', 'link-deps'], initial: bootstrapMode || 'none' },
+          { id: 'executionMode', label: 'Execution mode (auto = parallel on different providers)', type: 'select', options: ['auto', 'parallel', 'sequential'], initial: 'auto' },
           { id: 'timeoutSec', label: 'Per-model timeout (seconds)', type: 'number', min: 30, max: 1800, initial: String(DEFAULT_CONTENDER_TIMEOUT_SEC) },
         ]);
         if (!values) return;
         modelA = String(values.modelA || '').trim();
         modelB = String(values.modelB || '').trim();
+        thinkingA = normalizeThinkingLevel(values.thinkingA);
+        thinkingB = normalizeThinkingLevel(values.thinkingB);
         task = String(values.task || '').trim();
         verifyCmd = String(values.verifyCmd || '').trim();
+        bootstrapMode = values.bootstrap === 'link-deps' ? 'link-deps' : 'none';
         executionMode = String(values.executionMode || 'auto').trim();
         timeoutSec = Math.min(1800, Math.max(30, Math.round(Number(values.timeoutSec) || DEFAULT_CONTENDER_TIMEOUT_SEC)));
       } else {
@@ -520,7 +720,7 @@ export function createWorktreeBakeoffExtension({
           task = String((await targetCtx.ui?.input?.('Coding task prompt', '')) || '').trim();
         }
         if (!task) return;
-        verifyCmd = String((await targetCtx.ui?.input?.('Optional test/verify command (leave blank to skip)', '')) || '').trim();
+        verifyCmd = String((await targetCtx.ui?.input?.('Optional test/verify command (leave blank to skip)', verifyCmd)) || '').trim();
         const pickedMode = await targetCtx.ui?.select?.('Execution mode', ['auto', 'parallel', 'sequential']);
         if (pickedMode) executionMode = pickedMode;
       }
@@ -528,6 +728,15 @@ export function createWorktreeBakeoffExtension({
       if (!modelA || !modelB || !task) {
         targetCtx.ui?.notify?.('Model A, Model B, and task prompt are required.', 'warning');
         return;
+      }
+
+      if (setupCmd) {
+        const allowSetup = await confirmAction(
+          targetCtx,
+          'Run .pi/bakeoff.json setupCmd?',
+          `Repository .pi/bakeoff.json specifies a setup command:\n${setupCmd}\n\nRun it in each isolated worktree before starting?`,
+        );
+        if (!allowSetup) setupCmd = '';
       }
 
       const mode = resolveExecutionMode({ modelA, modelB, requested: executionMode });
@@ -538,8 +747,8 @@ export function createWorktreeBakeoffExtension({
       let wtA = '';
       let wtB = '';
       try {
-        wtA = await gitOps.createTempWorktree({ repoRoot: repo.repoRoot, baseCommit: repo.baseCommit, runId, slot: 'a' });
-        wtB = await gitOps.createTempWorktree({ repoRoot: repo.repoRoot, baseCommit: repo.baseCommit, runId, slot: 'b' });
+        wtA = await gitOps.createTempWorktree({ repoRoot: repo.repoRoot, baseCommit: effectiveBaseCommit, runId, slot: 'a' });
+        wtB = await gitOps.createTempWorktree({ repoRoot: repo.repoRoot, baseCommit: effectiveBaseCommit, runId, slot: 'b' });
       } catch (error) {
         if (wtA) await gitOps.removeWorktreeSafe(repo.repoRoot, wtA).catch(() => {});
         if (wtB) await gitOps.removeWorktreeSafe(repo.repoRoot, wtB).catch(() => {});
@@ -553,12 +762,24 @@ export function createWorktreeBakeoffExtension({
         return;
       }
 
+      const contenderA = createContenderState({ slot: 'a', model: modelA, thinking: thinkingA, worktreePath: wtA });
+      const contenderB = createContenderState({ slot: 'b', model: modelB, thinking: thinkingB, worktreePath: wtB });
+
+      if (bootstrapMode === 'link-deps' && typeof gitOps.bootstrapWorktreeDeps === 'function') {
+        const linkDirs = projectCfg.linkDirs?.length > 0 ? projectCfg.linkDirs : undefined;
+        contenderA.linkedDeps = await gitOps.bootstrapWorktreeDeps({ repoRoot: repo.repoRoot, wtPath: wtA, linkDirs });
+        contenderB.linkedDeps = await gitOps.bootstrapWorktreeDeps({ repoRoot: repo.repoRoot, wtPath: wtB, linkDirs });
+      }
+
       const run = {
         runId,
         slug,
         repoRoot: repo.repoRoot,
-        baseCommit: repo.baseCommit,
+        baseCommit: effectiveBaseCommit,
         baseBranch: repo.baseBranch,
+        usedDirtySnapshot,
+        bootstrapMode,
+        setupCmd,
         task,
         verifyCmd,
         parallel: mode.parallel,
@@ -567,10 +788,8 @@ export function createWorktreeBakeoffExtension({
         outcomeNotice: '',
         outcomeTone: 'info',
         actionBusy: false,
-        contenders: [
-          createContenderState({ slot: 'a', model: modelA, worktreePath: wtA }),
-          createContenderState({ slot: 'b', model: modelB, worktreePath: wtB }),
-        ],
+        judge: null,
+        contenders: [contenderA, contenderB],
       };
 
       currentRun = run;
@@ -620,6 +839,7 @@ export function createWorktreeBakeoffExtension({
       }
 
       await syncPanelNow(targetCtx);
+      await publishSummaryCard(targetCtx, run);
       if (!pichamber?.panel) {
         targetCtx.ui?.notify?.(formatCliBakeoffSummary(run), 'info');
       }
@@ -686,6 +906,73 @@ export function createWorktreeBakeoffExtension({
       } finally {
         currentRun.actionBusy = false;
         await syncPanelNow(activeCtx);
+        await publishSummaryCard(activeCtx, currentRun);
+      }
+    };
+
+    const handleJudgeCommand = async (ctx) => {
+      activeCtx = ctx || activeCtx;
+      if (!currentRun || currentRun.status === 'running') {
+        activeCtx?.ui?.notify?.('Wait for a bakeoff run to finish before judging.', 'warning');
+        return;
+      }
+      if (currentRun.judge?.status === 'working') return;
+
+      const runSnapshot = currentRun;
+      const judgeModel = await resolveJudgeModel(activeCtx, runSnapshot);
+      if (!judgeModel) {
+        activeCtx?.ui?.notify?.('No judge model available.', 'warning');
+        return;
+      }
+
+      runSnapshot.judge = { status: 'working', model: judgeModel, text: '', error: '' };
+      await syncPanelNow(activeCtx);
+
+      const judgeState = createContenderState({ slot: 'a', model: judgeModel });
+      const controller = new AbortController();
+      judgeAbort = controller;
+      let judgeChild = null;
+      let outcome;
+      try {
+        outcome = await runContenderAgent({
+          model: judgeModel,
+          prompt: buildJudgePrompt(runSnapshot),
+          cwd: runSnapshot.repoRoot || activeCtx.cwd || process.cwd(),
+          signal: controller.signal,
+          timeoutMs: judgeTimeoutMs,
+          noTools: true,
+          onChild: (ch) => {
+            if (judgeChild) liveChildren.delete(judgeChild);
+            judgeChild = ch;
+            if (ch) liveChildren.add(ch);
+          },
+          onEvent: (line, elapsedMs) => {
+            applyBakeoffJsonEvent(judgeState, line, elapsedMs);
+          },
+        });
+      } finally {
+        if (judgeAbort === controller) judgeAbort = null;
+        if (judgeChild) liveChildren.delete(judgeChild);
+      }
+
+      reportChildUsage(pi, activeCtx, {
+        kind: 'worktree-bakeoff-judge',
+        modelSpec: judgeModel,
+        inputTokens: judgeState.inputTokens,
+        outputTokens: judgeState.outputTokens,
+        totalTokens: judgeState.totalTokens,
+        note: `run=${runSnapshot.slug}`,
+      });
+
+      if (currentRun !== runSnapshot) return;
+      if (outcome.status === 'done' && !judgeState.error) {
+        runSnapshot.judge = { status: 'done', model: judgeModel, text: judgeState.text || '(empty verdict)', error: '' };
+      } else {
+        runSnapshot.judge = { status: 'failed', model: judgeModel, text: '', error: judgeState.error || outcome.error || 'Judge failed' };
+      }
+      await syncPanelNow(activeCtx);
+      if (!getPiChamber()?.panel) {
+        activeCtx.ui?.notify?.(runSnapshot.judge.text || runSnapshot.judge.error, 'info');
       }
     };
 
@@ -704,6 +991,9 @@ export function createWorktreeBakeoffExtension({
           sessionFile: ctx?.sessionManager?.getSessionFile?.(),
           isActive: () => Boolean(currentRun && currentRun.status === 'running'),
         });
+      }
+      if (typeof gitOps.sweepOrphanWorktrees === 'function') {
+        void gitOps.sweepOrphanWorktrees().catch(() => {});
       }
       void syncPanelNow(ctx, { initial: true });
     });
@@ -724,7 +1014,7 @@ export function createWorktreeBakeoffExtension({
     // --- Slash commands ---
 
     pi.registerCommand('bakeoff', {
-      description: 'Run two full-tool coding models in isolated git worktrees (/bakeoff [task | status | cancel | discard])',
+      description: 'Run two full-tool coding models in isolated git worktrees (/bakeoff [task | status | judge | cancel | discard | cleanup])',
       handler: async (args, ctx) => {
         activeCtx = ctx || activeCtx;
         const raw = String(args || '').trim();
@@ -741,6 +1031,17 @@ export function createWorktreeBakeoffExtension({
           await handleDiscardCommand(activeCtx);
           return;
         }
+        if (lower === 'judge') {
+          await handleJudgeCommand(activeCtx);
+          return;
+        }
+        if (lower === 'cleanup') {
+          const swept = typeof gitOps.sweepOrphanWorktrees === 'function'
+            ? await gitOps.sweepOrphanWorktrees()
+            : { sweptCount: 0 };
+          activeCtx.ui?.notify?.(`Swept ${swept.sweptCount} orphan bakeoff worktree(s).`, 'info');
+          return;
+        }
         await startBakeoffFlow(activeCtx, raw);
       },
     });
@@ -750,6 +1051,41 @@ export function createWorktreeBakeoffExtension({
       handler: async (args, ctx) => {
         activeCtx = ctx || activeCtx;
         await startBakeoffFlow(activeCtx, String(args || '').trim());
+      },
+    });
+
+    pi.registerCommand('bakeoff-judge', {
+      description: 'Run a 3rd judge model to compare Model A vs Model B bakeoff diffs and test results',
+      handler: async (_args, ctx) => {
+        await handleJudgeCommand(ctx);
+      },
+    });
+
+    pi.registerCommand('bakeoff-capture-adr', {
+      description: 'Open pi-decision-capture pre-filled with the chosen bakeoff winner (a|b)',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        if (!currentRun) {
+          activeCtx.ui?.notify?.('No bakeoff run available to capture as an ADR.', 'warning');
+          return;
+        }
+        const slot = String(args || 'a').trim().toLowerCase() === 'b' ? 'b' : 'a';
+        const payload = buildWinnerAdrPayload(currentRun, slot);
+        let handled = false;
+        try {
+          pi?.events?.emit?.('pi-decision-capture:open', {
+            ctx: activeCtx,
+            prefill: payload,
+            ack: () => { handled = true; },
+          });
+        } catch {}
+        if (!handled) {
+          const fallback = `# ${payload.title}\n- **Why:** ${payload.why}\n- **Alternative:** ${payload.alternative}\n- **Revisit trigger:** ${payload.revisitTrigger}`;
+          if (typeof activeCtx?.ui?.setEditorText === 'function') {
+            activeCtx.ui.setEditorText(`/capture ${payload.title}`);
+          }
+          activeCtx.ui?.notify?.(`pi-decision-capture listener unavailable; summary:\n${fallback}`, 'info');
+        }
       },
     });
 
@@ -780,6 +1116,7 @@ export function createWorktreeBakeoffExtension({
             slot: contender.slot,
             model: contender.model,
             task: currentRun.task,
+            linkedDeps: contender.linkedDeps || [],
           });
           await cleanupAllWorktrees(currentRun);
           currentRun.outcomeNotice = `Created branch ${branchName} (${commitSha.slice(0, 10)}) from ${contender.label} (${contender.model}) and removed temporary worktrees.`;
@@ -792,6 +1129,7 @@ export function createWorktreeBakeoffExtension({
         } finally {
           currentRun.actionBusy = false;
           await syncPanelNow(activeCtx);
+          await publishSummaryCard(activeCtx, currentRun);
         }
       },
     });
@@ -818,6 +1156,7 @@ export function createWorktreeBakeoffExtension({
             repoRoot: currentRun.repoRoot,
             wtPath: contender.worktreePath,
             baseCommit: currentRun.baseCommit,
+            linkedDeps: contender.linkedDeps || [],
           });
           await cleanupAllWorktrees(currentRun);
           currentRun.outcomeNotice = `Applied ${contender.label} (${contender.model}) patch cleanly to primary working tree and removed temporary worktrees.`;
@@ -830,6 +1169,7 @@ export function createWorktreeBakeoffExtension({
         } finally {
           currentRun.actionBusy = false;
           await syncPanelNow(activeCtx);
+          await publishSummaryCard(activeCtx, currentRun);
         }
       },
     });

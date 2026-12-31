@@ -1,6 +1,6 @@
 {
   "name": "pi-live-reviewer",
-  "version": "1.0.7",
+  "version": "1.1.0",
   "license": "MIT",
   "type": "module",
   "description": "Async over-the-shoulder shadow code reviewer on a second model/GPU for PiChamber and Pi CLI. Zero default prompt overhead, auto-enabled with autonomous Critical self-improvement and toggleable C#/Rust/TypeScript/PowerShell/Python/Go best-practice checklists.",

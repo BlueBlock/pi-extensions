@@ -89,6 +89,7 @@ export function finalizeVariantResult(variant) {
   return {
     id: variant.id,
     model: variant.model,
+    thinking: String(variant.thinking || 'default'),
     status: variant.status,
     text: capped.text,
     truncated: capped.truncated,
@@ -100,6 +101,31 @@ export function finalizeVariantResult(variant) {
     totalTokens: Number(variant.totalTokens || 0),
     tokPerSec,
   };
+}
+
+export function buildCompareJudgePrompt(run) {
+  const blind = Boolean(run?.blind && !run?.revealed);
+  const results = Array.isArray(run?.results) ? run.results : [];
+  const blocks = results.map((r, idx) => {
+    const label = blind ? `Candidate ${idx + 1}` : `${r.model}${r.thinking && r.thinking !== 'default' ? ` (thinking=${r.thinking})` : ''}`;
+    return [
+      `## ${label} [${r.status}]`,
+      r.status === 'failed'
+        ? `Error: ${r.error || 'failed'}`
+        : String(r.text || '(empty)').slice(0, 6000),
+    ].join('\n');
+  });
+
+  return [
+    'Compare the model responses below to the same prompt on factual accuracy, completeness, clarity, and trade-offs.',
+    'Keep the verdict concise (<= 10 lines):',
+    '1. **Best response:** pick the strongest candidate and state why in 1–2 sentences.',
+    '2. **Notable differences or flaws:** concise bullet points.',
+    '',
+    `Prompt: ${String(run?.prompt || '').slice(0, 2000)}`,
+    '',
+    ...blocks,
+  ].join('\n\n');
 }
 
 export function formatCliSummary(run) {

@@ -93,15 +93,15 @@ test('panel HTML includes Stacked toggle, Cancel button, live working stream, an
   assert.ok(totalBytes < 200 * 1024, `expected payload < 200 KB, got ${totalBytes}`);
 });
 
-test('pichamber.form uses initial (never defaultValue) on /compare', async () => {
+test('pichamber.form uses initial (never defaultValue) on /compare in both fallback and model-dropdown modes', async () => {
   const savedPiChamber = globalThis.pichamber;
-  let formFieldsSeen = null;
+  const formsSeen = [];
 
   globalThis.pichamber = {
     apiVersion: 1,
     panel: async () => {},
     form: async (_ctx, _title, fields) => {
-      formFieldsSeen = fields;
+      formsSeen.push(fields);
       return undefined; // cancel before spawning child pi
     },
   };
@@ -113,21 +113,146 @@ test('pichamber.form uses initial (never defaultValue) on /compare', async () =>
       registerCommand: (name, spec) => commands.set(name, spec),
     });
 
-    const ctx = {
+    // Fallback (empty modelRegistry) -> 5 fields.
+    const ctxNoReg = {
       cwd: process.cwd(),
       model: { provider: 'gpu-a', id: 'coder-1' },
       ui: { notify: () => {} },
     };
-
-    await commands.get('compare').handler('Compare these answers', ctx);
-    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length === 3);
-    for (const field of formFieldsSeen) {
+    await commands.get('compare').handler('Compare these answers', ctxNoReg);
+    assert.equal(formsSeen[0].length, 5);
+    for (const field of formsSeen[0]) {
       assert.equal('defaultValue' in field, false, `field ${field.id} must not use defaultValue`);
       assert.equal(typeof field.initial, 'string', `field ${field.id} must set string initial`);
     }
-    assert.equal(formFieldsSeen.find((f) => f.id === 'prompt').initial, 'Compare these answers');
-    assert.equal(formFieldsSeen.find((f) => f.id === 'models').initial, 'gpu-a/coder-1');
-    assert.equal(formFieldsSeen.find((f) => f.id === 'parallel').initial, 'false');
+    assert.equal(formsSeen[0].find((f) => f.id === 'prompt').initial, 'Compare these answers');
+    assert.equal(formsSeen[0].find((f) => f.id === 'models').initial, 'gpu-a/coder-1');
+    assert.equal(formsSeen[0].find((f) => f.id === 'blind').initial, 'false');
+
+    // Populated modelRegistry -> 10 dropdown fields (<= 12 limit).
+    const ctxWithReg = {
+      cwd: process.cwd(),
+      model: { provider: 'gpu-a', id: 'coder-1' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'coder-1' },
+          { provider: 'gpu-b', id: 'coder-2' },
+        ],
+      },
+      ui: { notify: () => {} },
+    };
+    await commands.get('compare').handler('Compare with dropdowns', ctxWithReg);
+    assert.equal(formsSeen[1].length, 10);
+    assert.equal(formsSeen[1].find((f) => f.id === 'model1').type, 'select');
+    assert.equal(formsSeen[1].find((f) => f.id === 'model2').type, 'select');
+    for (const field of formsSeen[1]) {
+      assert.equal('defaultValue' in field, false);
+      assert.equal(typeof field.initial, 'string');
+    }
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+  }
+});
+
+test('supports Blind A/B masking + reveal/pick winner, load into composer, judge summary, and usage reporting', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const panels = [];
+  const usages = [];
+  let editorText = '';
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    panel: async (_ctx, p) => { panels.push(p); },
+    form: async () => ({
+      prompt: 'Explain lock-free queues',
+      model1: 'gpu-a/alpha',
+      thinking1: 'low',
+      model2: 'gpu-b/beta',
+      thinking2: 'high',
+      model3: '(none)',
+      model4: '(none)',
+      models: '',
+      parallel: 'false',
+      blind: 'true',
+    }),
+  };
+
+  try {
+    const handlers = new Map();
+    const commands = new Map();
+    const fakePi = {
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      registerCommand(name, spec) { commands.set(name, spec); },
+      appendUsage: (u) => usages.push(u),
+    };
+
+    const runSpecs = [];
+    const ext = createModelCompareExtension({
+      runModel: async ({ model, thinking, prompt }) => {
+        runSpecs.push({ model, thinking, isJudge: prompt.includes('Compare the model responses') });
+        return finalizeVariantResult({
+          id: model.replace('/', '-'),
+          model,
+          thinking,
+          status: 'done',
+          text: prompt.includes('Compare the model responses') ? 'Candidate 2 is clearer.' : `Answer from ${model}`,
+          error: '',
+          totalMs: 250,
+          ttftMs: 40,
+          inputTokens: 50,
+          outputTokens: 40,
+          totalTokens: 90,
+        });
+      },
+    });
+
+    ext(fakePi);
+    const ctx = {
+      cwd: process.cwd(),
+      model: { provider: 'gpu-a', id: 'alpha' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'alpha' },
+          { provider: 'gpu-b', id: 'beta' },
+        ],
+      },
+      ui: {
+        notify: () => {},
+        setEditorText: (t) => { editorText = t; },
+      },
+    };
+
+    for (const fn of handlers.get('session_start') || []) await fn({}, ctx);
+    await commands.get('compare').handler('', ctx);
+
+    // Real model names MUST be masked while Blind A/B is unrevealed!
+    const blindData = panels[panels.length - 1].body.data;
+    assert.equal(blindData.blind, true);
+    assert.equal(blindData.revealed, false);
+    assert.deepEqual(blindData.results.map((r) => r.model), ['Candidate 1', 'Candidate 2']);
+    assert.equal(runSpecs[0].thinking, 'low');
+    assert.equal(runSpecs[1].thinking, 'high');
+    assert.equal(usages.length, 2);
+
+    // Judge summary evaluates both responses and reports usage.
+    await commands.get('compare-judge').handler('', ctx);
+    assert.equal(panels[panels.length - 1].body.data.judge.status, 'done');
+    assert.match(panels[panels.length - 1].body.data.judge.text, /Candidate 2 is clearer/);
+    assert.equal(usages.length, 3);
+
+    // Load response 1 into composer.
+    await commands.get('compare-load-composer').handler('1', ctx);
+    assert.equal(editorText, 'Answer from gpu-b/beta');
+
+    // Reveal & pick winner index 1 -> unmasks real model names and sets winnerIndex!
+    await commands.get('compare-reveal').handler('1', ctx);
+    const revealedData = panels[panels.length - 1].body.data;
+    assert.equal(revealedData.revealed, true);
+    assert.equal(revealedData.winnerIndex, 1);
+    assert.deepEqual(revealedData.results.map((r) => r.model), ['gpu-a/alpha', 'gpu-b/beta']);
   } finally {
     globalThis.pichamber = savedPiChamber;
   }

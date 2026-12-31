@@ -14,6 +14,12 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_MAX_DIFF_BYTES = 64 * 1024;
 export const DEFAULT_MAX_FILE_BYTES = 16 * 1024;
 export const DEFAULT_MAX_UNTRACKED_FILES = 12;
+export const VALID_REVIEW_SCOPES = Object.freeze(['working', 'staged', 'branch']);
+
+export function normalizeReviewScope(scope) {
+  const clean = String(scope || '').trim().toLowerCase();
+  return VALID_REVIEW_SCOPES.includes(clean) ? clean : 'working';
+}
 
 const SKIPPED_DIFF_BASENAMES = new Set([
   'package-lock.json',
@@ -238,6 +244,131 @@ export function sliceUtf8Bytes(text, maxBytes) {
 }
 
 /**
+ * Extract a concise 5–11 line unified-diff hunk snippet around `targetLine` for
+ * a finding's detail view. Returns '' when no matching file section exists.
+ */
+export function extractDiffHunk(diffText, filePath, targetLine = null, { contextLines = 4, maxChars = 900 } = {}) {
+  const wanted = normalizeRepoPath(filePath).toLowerCase();
+  if (!wanted || !diffText) return '';
+  const sections = splitUnifiedDiffByFile(diffText);
+  const section = sections.find((s) => s.file.toLowerCase() === wanted)
+    || sections.find((s) => s.file.toLowerCase().endsWith(`/${wanted}`) || wanted.endsWith(`/${s.file.toLowerCase()}`));
+  if (!section) return '';
+
+  const lines = section.text.split(/\r?\n/);
+  const hunks = [];
+  let current = null;
+
+  for (const line of lines) {
+    const hdr = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hdr) {
+      if (current) hunks.push(current);
+      current = {
+        header: line,
+        newStart: Number(hdr[3]) || 1,
+        entries: [],
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith('\\ No newline')) continue;
+    current.entries.push(line);
+  }
+  if (current) hunks.push(current);
+  if (hunks.length === 0) return '';
+
+  // Annotate each hunk entry with its approximate new-file line number.
+  const annotatedHunks = hunks.map((h) => {
+    let curNew = h.newStart;
+    const rows = h.entries.map((text) => {
+      let newLine = null;
+      if (text.startsWith('+')) {
+        newLine = curNew;
+        curNew += 1;
+      } else if (text.startsWith('-')) {
+        newLine = curNew;
+      } else {
+        newLine = curNew;
+        curNew += 1;
+      }
+      return { text, newLine };
+    });
+    return { header: h.header, rows };
+  });
+
+  let pickedHunk = annotatedHunks[0];
+  let centerIdx = 0;
+
+  if (Number.isInteger(targetLine) && targetLine > 0) {
+    let bestDist = Infinity;
+    for (const h of annotatedHunks) {
+      for (let i = 0; i < h.rows.length; i += 1) {
+        const dist = Math.abs((h.rows[i].newLine ?? 0) - targetLine);
+        if (dist < bestDist) {
+          bestDist = dist;
+          pickedHunk = h;
+          centerIdx = i;
+        }
+      }
+    }
+  } else {
+    const firstAdded = pickedHunk.rows.findIndex((r) => r.text.startsWith('+') || r.text.startsWith('-'));
+    centerIdx = firstAdded >= 0 ? firstAdded : 0;
+  }
+
+  const startIdx = Math.max(0, centerIdx - contextLines);
+  const endIdx = Math.min(pickedHunk.rows.length, centerIdx + contextLines + 2);
+  const snippetLines = [
+    pickedHunk.header,
+    ...pickedHunk.rows.slice(startIdx, endIdx).map((r) => r.text),
+  ];
+  const joined = snippetLines.join('\n');
+  return joined.length > maxChars ? `${joined.slice(0, maxChars)}\n…` : joined;
+}
+
+/**
+ * Auto-detect a repository's default base branch ref (`origin/HEAD`, `origin/main`,
+ * `origin/master`, `main`, or `master`) for Pre-PR branch diffs.
+ */
+export async function detectBaseBranch(gitRoot, { currentBranch = '', explicitBase = '' } = {}) {
+  const tryRef = async (ref) => {
+    const clean = String(ref || '').trim();
+    if (!clean) return '';
+    try {
+      await execGit(gitRoot, ['rev-parse', '--verify', '--quiet', clean]);
+      return clean;
+    } catch {
+      return '';
+    }
+  };
+
+  if (explicitBase) {
+    const resolved = await tryRef(explicitBase);
+    if (resolved) return resolved;
+  }
+
+  try {
+    const { stdout } = await execGit(gitRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+    const sym = stdout.trim();
+    if (sym && sym !== currentBranch) {
+      const resolved = await tryRef(sym);
+      if (resolved) return resolved;
+    }
+  } catch {
+    // origin/HEAD may not be configured.
+  }
+
+  const candidates = ['origin/main', 'origin/master', 'main', 'master'];
+  for (const cand of candidates) {
+    if (cand === currentBranch) continue;
+    const resolved = await tryRef(cand);
+    if (resolved) return resolved;
+  }
+
+  return '';
+}
+
+/**
  * Build a strictly bounded diff payload suitable for a local LLM code reviewer.
  * Filters noisy lockfiles/binaries into a skipped list, bounds per-file sections,
  * and caps the combined UTF-8 payload at `maxBytes`.
@@ -357,17 +488,20 @@ async function execGit(cwd, args, timeout = 8000) {
 }
 
 /**
- * Collect the bounded working-tree diff for a workspace directory.
- * Prefers `git diff HEAD` (falling back to `git diff` on unborn branches) plus
- * newly created untracked files, or falls back to reading touched files when
- * outside a git repository.
+ * Collect the bounded diff for a workspace directory across scopes:
+ * - `working` (default): `git diff HEAD` + untracked files (`-uall`)
+ * - `staged`: `git diff --cached`
+ * - `branch`: `git diff <baseRef>...HEAD` (auto-detecting `origin/HEAD`, `main`, or `master`)
  */
 export async function collectWorkspaceDiff({
   cwd,
   touchedFiles = [],
+  scope = 'working',
+  baseBranch = '',
   maxBytes = DEFAULT_MAX_DIFF_BYTES,
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
 } = {}) {
+  const effectiveScope = normalizeReviewScope(scope);
   const workDir = cwd || process.cwd();
   const canonicalWorkDir = await fs.realpath(workDir).catch(() => workDir);
   const focusFiles = [...new Set(touchedFiles.map((f) => normalizeRepoPath(f, canonicalWorkDir)).filter(Boolean))];
@@ -391,6 +525,10 @@ export async function collectWorkspaceDiff({
   }
 
   if (!isGitRepo) {
+    if (effectiveScope !== 'working') {
+      const capped = capDiffForReview({ maxBytes, maxFileBytes });
+      return { ...capped, isGitRepo: false, branch: '', baseRef: '', scope: effectiveScope, gitRoot: canonicalWorkDir };
+    }
     const extraSections = [];
     const preSkippedFiles = [];
     for (const rel of focusFiles) {
@@ -418,7 +556,7 @@ export async function collectWorkspaceDiff({
       maxBytes,
       maxFileBytes,
     });
-    return { ...capped, isGitRepo: false, branch: '', gitRoot: canonicalWorkDir };
+    return { ...capped, isGitRepo: false, branch: '', baseRef: '', scope: effectiveScope, gitRoot: canonicalWorkDir };
   }
 
   // Normalize touched files relative to canonical gitRoot so Windows 8.3 short
@@ -435,6 +573,43 @@ export async function collectWorkspaceDiff({
   );
   const gitFocusFiles = [...new Set(resolvedFocus.filter(Boolean))];
   const focusSet = new Set(gitFocusFiles);
+
+  if (effectiveScope === 'staged') {
+    let unifiedDiff = '';
+    try {
+      const { stdout } = await execGit(gitRoot, ['diff', '--cached', '--no-color', '--unified=3']);
+      unifiedDiff = stdout || '';
+    } catch {
+      unifiedDiff = '';
+    }
+    const capped = capDiffForReview({
+      unifiedDiff,
+      focusFiles: gitFocusFiles,
+      maxBytes,
+      maxFileBytes,
+    });
+    return { ...capped, isGitRepo: true, branch, baseRef: '', scope: effectiveScope, gitRoot };
+  }
+
+  if (effectiveScope === 'branch') {
+    const baseRef = await detectBaseBranch(gitRoot, { currentBranch: branch, explicitBase: baseBranch });
+    let unifiedDiff = '';
+    if (baseRef) {
+      try {
+        const { stdout } = await execGit(gitRoot, ['diff', '--no-color', '--unified=3', `${baseRef}...HEAD`]);
+        unifiedDiff = stdout || '';
+      } catch {
+        unifiedDiff = '';
+      }
+    }
+    const capped = capDiffForReview({
+      unifiedDiff,
+      focusFiles: gitFocusFiles,
+      maxBytes,
+      maxFileBytes,
+    });
+    return { ...capped, isGitRepo: true, branch, baseRef, scope: effectiveScope, gitRoot };
+  }
 
   let unifiedDiff = '';
   try {
@@ -526,5 +701,5 @@ export async function collectWorkspaceDiff({
     maxBytes,
     maxFileBytes,
   });
-  return { ...capped, isGitRepo: true, branch, gitRoot };
+  return { ...capped, isGitRepo: true, branch, baseRef: '', scope: effectiveScope, gitRoot };
 }

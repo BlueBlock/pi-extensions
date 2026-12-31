@@ -14,7 +14,18 @@ import {
 export const SEVERITIES = Object.freeze(['critical', 'warning', 'suggestion']);
 const SEVERITY_RANK = Object.freeze({ critical: 0, warning: 1, suggestion: 2 });
 export const MAX_FINDINGS = 24;
+export const MAX_TOOL_STEPS = 12;
 export const ERROR_CAP = 2000;
+
+function summarizeToolStep(toolName, args) {
+  const name = String(toolName || 'tool');
+  if (!args || typeof args !== 'object') return name;
+  const target = args.path || args.file_path || args.filePath || args.pattern || args.glob;
+  if (typeof target === 'string' && target.trim()) {
+    return `${name} ${target.trim().slice(0, 80)}`;
+  }
+  return name;
+}
 
 export function normalizeSeverity(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -51,6 +62,8 @@ export function computeFindingFingerprint(finding) {
 export function buildReviewPrompt({
   diffText,
   branch = '',
+  baseRef = '',
+  scope = 'working',
   touchedFiles = [],
   includedFiles = [],
   languageRules = DEFAULT_LANGUAGE_RULES,
@@ -65,42 +78,76 @@ export function buildReviewPrompt({
   });
   const languageSection = buildLanguageGuidanceSection(matchedPacks);
   const cleanProjectRules = String(projectRules || '').trim();
+  const isBranchReview = scope === 'branch';
 
-  const contextLines = [
-    'You are an asynchronous "over-the-shoulder" code reviewer watching an IN-PROGRESS coding session.',
-    'Review the working diff below and report ONLY high-signal issues.',
-    '',
-    'Focus on:',
-    '- critical: crashes, data corruption, security vulnerabilities (injection, SSRF, auth bypass, path traversal, unsafe deserialization, weak/broken crypto, leaked secrets/credentials), broken contracts/APIs, race conditions, deadlocks, or wrong business logic.',
-    '- warning: edge-case bugs, unhandled error paths, resource/process leaks, or subtle regressions.',
-    '- suggestion: concise, high-leverage improvements (at most 3).',
-    ...(languageSection ? ['', languageSection] : []),
-    ...(cleanProjectRules ? ['', 'Project-specific review rules (.pi/live-reviewer-rules.md):', cleanProjectRules] : []),
-    '',
-    'IMPORTANT — This is an IN-PROGRESS diff:',
-    '- IGNORE temporary incomplete cross-file wiring (e.g., new helpers/exports not yet imported everywhere, work-in-progress TODOs, formatting/style nits, or missing docs/tests not yet written).',
-    '- If there are no genuine issues worth interrupting for, return an empty "findings" array.',
-    '',
-    'Respond with ONLY a single JSON object (no prose before or after) matching this schema:',
-    '{',
-    '  "summary": "One concise sentence summarizing the diff health",',
-    '  "findings": [',
-    '    {',
-    '      "severity": "critical" | "warning" | "suggestion",',
-    '      "file": "relative/path.ext",',
-    '      "line": 42,',
-    '      "title": "Short specific title (<= 80 chars)",',
-    '      "detail": "Why this is a concrete bug or risk (1-3 sentences)",',
-    '      "fix": "Concrete minimal fix (1-2 sentences)"',
-    '    }',
-    '  ]',
-    '}',
-  ];
+  const contextLines = isBranchReview
+    ? [
+      'You are an adversarial Pre-PR code reviewer auditing a full branch diff before pull request submission.',
+      'Review the complete branch diff below and report ONLY high-signal issues.',
+      '',
+      'Focus on:',
+      '- critical: crashes, data corruption, security vulnerabilities (injection, SSRF, auth bypass, path traversal, unsafe deserialization, weak/broken crypto, leaked secrets/credentials), broken contracts/APIs, race conditions, deadlocks, or wrong business logic.',
+      '- warning: edge-case bugs, unhandled error paths, missing cleanup/shutdown bounds, resource/process leaks, missing regression tests for risky changes, or subtle regressions.',
+      '- suggestion: concise, high-leverage improvements (at most 3).',
+      ...(languageSection ? ['', languageSection] : []),
+      ...(cleanProjectRules ? ['', 'Project-specific review rules (.pi/live-reviewer-rules.md):', cleanProjectRules] : []),
+      '',
+      'IMPORTANT — Pre-PR branch review:',
+      '- Check cross-file wiring, boundary invariants, and error paths carefully; still avoid pure formatting or style nitpicks.',
+      '- If there are no genuine issues worth addressing before merge, return an empty "findings" array.',
+      '',
+      'Respond with ONLY a single JSON object (no prose before or after) matching this schema:',
+      '{',
+      '  "summary": "One concise sentence summarizing the branch diff health",',
+      '  "findings": [',
+      '    {',
+      '      "severity": "critical" | "warning" | "suggestion",',
+      '      "file": "relative/path.ext",',
+      '      "line": 42,',
+      '      "title": "Short specific title (<= 80 chars)",',
+      '      "detail": "Why this is a concrete bug or risk (1-3 sentences)",',
+      '      "fix": "Concrete minimal fix (1-2 sentences)"',
+      '    }',
+      '  ]',
+      '}',
+    ]
+    : [
+      'You are an asynchronous "over-the-shoulder" code reviewer watching an IN-PROGRESS coding session.',
+      'Review the working diff below and report ONLY high-signal issues.',
+      '',
+      'Focus on:',
+      '- critical: crashes, data corruption, security vulnerabilities (injection, SSRF, auth bypass, path traversal, unsafe deserialization, weak/broken crypto, leaked secrets/credentials), broken contracts/APIs, race conditions, deadlocks, or wrong business logic.',
+      '- warning: edge-case bugs, unhandled error paths, resource/process leaks, or subtle regressions.',
+      '- suggestion: concise, high-leverage improvements (at most 3).',
+      ...(languageSection ? ['', languageSection] : []),
+      ...(cleanProjectRules ? ['', 'Project-specific review rules (.pi/live-reviewer-rules.md):', cleanProjectRules] : []),
+      '',
+      'IMPORTANT — This is an IN-PROGRESS diff:',
+      '- IGNORE temporary incomplete cross-file wiring (e.g., new helpers/exports not yet imported everywhere, work-in-progress TODOs, formatting/style nits, or missing docs/tests not yet written).',
+      '- If there are no genuine issues worth interrupting for, return an empty "findings" array.',
+      '',
+      'Respond with ONLY a single JSON object (no prose before or after) matching this schema:',
+      '{',
+      '  "summary": "One concise sentence summarizing the diff health",',
+      '  "findings": [',
+      '    {',
+      '      "severity": "critical" | "warning" | "suggestion",',
+      '      "file": "relative/path.ext",',
+      '      "line": 42,',
+      '      "title": "Short specific title (<= 80 chars)",',
+      '      "detail": "Why this is a concrete bug or risk (1-3 sentences)",',
+      '      "fix": "Concrete minimal fix (1-2 sentences)"',
+      '    }',
+      '  ]',
+      '}',
+    ];
 
   const meta = [];
   if (branch) meta.push(`Branch: ${branch}`);
+  if (scope === 'branch') meta.push(`Scope: branch vs ${baseRef || 'base'}`);
+  else if (scope === 'staged') meta.push('Scope: staged');
   meta.push(`Trigger: ${triggerReason}`);
-  if (touchedFiles.length > 0) meta.push(`Recently modified: ${touchedFiles.slice(0, 12).join(', ')}`);
+  if (touchedFiles.length > 0 && !isBranchReview) meta.push(`Recently modified: ${touchedFiles.slice(0, 12).join(', ')}`);
   if (matchedPacks.length > 0) meta.push(`Language rules: ${matchedPacks.map((p) => p.label).join(', ')}`);
   if (cleanProjectRules) meta.push('Project rules: .pi/live-reviewer-rules.md');
   if (truncated) meta.push('Note: diff was capped to fit review budget.');
@@ -129,6 +176,39 @@ export function applyPiJsonEvent(state, rawLine, elapsedMs = 0) {
     return state;
   }
   if (!event || typeof event !== 'object') return state;
+
+  if (event.type === 'tool_execution_start') {
+    const summary = summarizeToolStep(event.toolName, event.args);
+    state.toolCallCount = (Number(state.toolCallCount) || 0) + 1;
+    state.currentTool = summary;
+    if (!Array.isArray(state.steps)) state.steps = [];
+    state.steps.push({
+      id: String(event.toolCallId || `t-${state.toolCallCount}`),
+      text: summary,
+      state: 'working',
+      durationMs: null,
+    });
+    if (state.steps.length > MAX_TOOL_STEPS) {
+      state.steps = state.steps.slice(-MAX_TOOL_STEPS);
+    }
+    return state;
+  }
+
+  if (event.type === 'tool_execution_end') {
+    if (Array.isArray(state.steps)) {
+      const id = String(event.toolCallId || '');
+      const step = [...state.steps].reverse().find((s) => (id ? s.id === id : s.state === 'working'));
+      if (step) {
+        step.state = event.isError ? 'failed' : 'done';
+        if (typeof event.durationMs === 'number') {
+          step.durationMs = Math.round(event.durationMs);
+        }
+      }
+      const stillWorking = [...state.steps].reverse().find((s) => s.state === 'working');
+      state.currentTool = stillWorking ? stillWorking.text : '';
+    }
+    return state;
+  }
 
   if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
     const delta = String(event.assistantMessageEvent.delta || '');
@@ -370,4 +450,66 @@ export function formatCliStatus(state) {
   if (counts.warning > 0) parts.push(`${counts.warning} warn`);
   if (counts.suggestion > 0) parts.push(`${counts.suggestion} sug`);
   return `Live Review: ${parts.join(' · ')}`;
+}
+
+function wrapLine(text, maxWidth) {
+  const width = Math.max(20, Number(maxWidth) || 80);
+  const str = String(text || '');
+  if (str.length <= width) return [str];
+  const out = [];
+  let rest = str;
+  while (rest.length > width) {
+    let split = rest.lastIndexOf(' ', width);
+    if (split < Math.floor(width * 0.4)) split = width;
+    out.push(rest.slice(0, split).trimEnd());
+    rest = rest.slice(split).trimStart();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+/**
+ * Native Pi TUI / PiChamber custom message renderer for `pi-live-reviewer`
+ * injected findings (zero external dependencies).
+ */
+export function createLiveReviewerMessageRenderer() {
+  return function renderLiveReviewerMessage(message, options = {}, theme = null) {
+    const details = message?.details && typeof message.details === 'object' ? message.details : {};
+    const autoSent = Boolean(details.autoSent);
+    const model = String(details.reviewerModel || 'shadow reviewer');
+    const rawContent = typeof message?.content === 'string'
+      ? message.content
+      : (Array.isArray(message?.content)
+        ? message.content.filter((b) => b?.type === 'text').map((b) => String(b.text || '')).join('\n')
+        : '');
+    const count = Array.isArray(details.findingIds) ? details.findingIds.length : 0;
+    const header = autoSent
+      ? `Live Reviewer · Auto-flagged Critical (${model}${count ? `, ${count}` : ''})`
+      : `Live Reviewer · Feedback (${model}${count ? `, ${count}` : ''})`;
+
+    const expanded = options?.expanded !== false;
+    const paintHeader = (s) => (typeof theme?.bold === 'function' ? theme.bold(s) : s);
+    const paintMuted = (s) => (typeof theme?.fg === 'function' ? theme.fg('muted', s) : s);
+
+    return {
+      render(width) {
+        const innerWidth = Math.max(24, (Number(width) || 80) - 2);
+        const lines = [paintHeader(header)];
+        const bodyLines = rawContent
+          .split(/\r?\n/)
+          .filter((l, idx) => !(idx === 0 && l.startsWith('[Live Reviewer')));
+        const visible = expanded ? bodyLines : bodyLines.slice(0, 4);
+        for (const line of visible) {
+          for (const wrapped of wrapLine(line, innerWidth)) {
+            lines.push(`  ${wrapped}`);
+          }
+        }
+        if (!expanded && bodyLines.length > 4) {
+          lines.push(`  ${paintMuted(`… ${bodyLines.length - 4} more line(s)`)}`);
+        }
+        return lines;
+      },
+      invalidate() {},
+    };
+  };
 }

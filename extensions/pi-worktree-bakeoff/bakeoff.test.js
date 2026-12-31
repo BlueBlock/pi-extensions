@@ -19,13 +19,18 @@ import { getModelExtensionArgs, resolvePiSpawnSpec, runShellVerify, spawnPiChild
 import {
   applyWinnerAsBranch,
   applyWinnerAsPatch,
+  bootstrapWorktreeDeps,
   captureWorktreeDiff,
+  createDirtySnapshotCommit,
   createTempWorktree,
   evaluateRepoReadiness,
   execGit,
+  getWorktreeMetaPath,
   inspectGitRepo,
   isSafeBakeoffWorktreePath,
+  loadBakeoffProjectConfig,
   removeWorktreeSafe,
+  sweepOrphanWorktrees,
 } from './lib/worktree.js';
 import { createWorktreeBakeoffExtension } from './index.js';
 
@@ -540,7 +545,7 @@ test('PiChamber mode uses form initial values, confirms apply-branch/discard, an
     for (const fn of handlers.get('session_start') || []) await fn({}, ctx);
     await registered.get('bakeoff').handler('', ctx);
 
-    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length === 6);
+    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length === 9);
     for (const f of formFieldsSeen) {
       assert.equal('defaultValue' in f, false, `form field ${f.id} must use initial, not defaultValue`);
     }
@@ -555,6 +560,216 @@ test('PiChamber mode uses form initial values, confirms apply-branch/discard, an
     // `/bakeoff discard` subcommand works without relying on pi.commands.
     await registered.get('bakeoff').handler('discard', ctx);
     assert.equal(confirmCalls, 2);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+  }
+});
+
+test('real git integration: dependency junction bootstrap never leaks into diffs or deletes host node_modules, dirty stash snapshot preserves working tree, and orphan sweep prunes dead PIDs only', async () => {
+  const repoDir = await initTempGitRepo();
+  const wtList = [];
+  const customTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-bakeoff-sweep-'));
+
+  try {
+    // Seed an untracked top-level node_modules with a sentinel file + .pi/bakeoff.json.
+    await fs.mkdir(path.join(repoDir, 'node_modules', 'demo-pkg'), { recursive: true });
+    const sentinel = path.join(repoDir, 'node_modules', 'demo-pkg', 'sentinel.txt');
+    await fs.writeFile(sentinel, 'DO-NOT-DELETE-HOST-DEPS\n', 'utf8');
+    await fs.mkdir(path.join(repoDir, '.pi'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, '.pi', 'bakeoff.json'), JSON.stringify({ verifyCmd: 'npm test', bootstrap: 'link-deps' }), 'utf8');
+
+    const projCfg = await loadBakeoffProjectConfig(repoDir);
+    assert.equal(projCfg.verifyCmd, 'npm test');
+    assert.equal(projCfg.bootstrap, 'link-deps');
+
+    // Modify tracked app.js WITHOUT committing -> createDirtySnapshotCommit creates anonymous base!
+    await fs.writeFile(path.join(repoDir, 'app.js'), 'export const value = 7;\n', 'utf8');
+    const snap = await createDirtySnapshotCommit(repoDir);
+    assert.equal(snap.usedSnapshot, true);
+    assert.ok(snap.commitSha.length >= 12);
+    // Primary stash stack must stay empty and working tree untouched!
+    const { stdout: stashList } = await execGit(repoDir, ['stash', 'list']);
+    assert.equal(stashList.trim(), '');
+    assert.equal(await fs.readFile(path.join(repoDir, 'app.js'), 'utf8'), 'export const value = 7;\n');
+
+    // Create worktree from dirty snapshot and link node_modules.
+    const wtA = await createTempWorktree({ repoRoot: repoDir, baseCommit: snap.commitSha, runId: 'boot1', slot: 'a', tmpBase: customTmp });
+    wtList.push(wtA);
+    assert.equal(await fs.readFile(path.join(wtA, 'app.js'), 'utf8'), 'export const value = 7;\n');
+
+    const linked = await bootstrapWorktreeDeps({ repoRoot: repoDir, wtPath: wtA, tmpBase: customTmp });
+    assert.deepEqual(linked, ['node_modules']);
+    assert.equal(await fs.readFile(path.join(wtA, 'node_modules', 'demo-pkg', 'sentinel.txt'), 'utf8'), 'DO-NOT-DELETE-HOST-DEPS\n');
+
+    // Agent modifies app.js in worktree -> captured diff & branch commit MUST exclude node_modules!
+    await fs.writeFile(path.join(wtA, 'app.js'), 'export const value = 77;\n', 'utf8');
+    const diff = await captureWorktreeDiff({ wtPath: wtA, baseCommit: snap.commitSha, linkedDeps: linked });
+    assert.equal(diff.hasChanges, true);
+    assert.deepEqual(diff.files.map((f) => f.file), ['app.js']);
+    assert.doesNotMatch(diff.text, /node_modules/);
+
+    const { branchName } = await applyWinnerAsBranch({
+      repoRoot: repoDir,
+      wtPath: wtA,
+      baseCommit: snap.commitSha,
+      slug: 'snap-boot',
+      slot: 'a',
+      model: 'gpu-a/m1',
+      task: 'Update snapshot',
+      linkedDeps: linked,
+    });
+    const { stdout: branchFiles } = await execGit(repoDir, ['show', '--name-only', '--pretty=format:', branchName]);
+    assert.match(branchFiles, /app\.js/);
+    assert.doesNotMatch(branchFiles, /node_modules/);
+
+    // Safe removal MUST unlink junction first and leave host repo's node_modules 100% intact!
+    await removeWorktreeSafe(repoDir, wtA, { tmpBase: customTmp, linkedDeps: linked });
+    assert.equal(await fs.readFile(sentinel, 'utf8'), 'DO-NOT-DELETE-HOST-DEPS\n');
+
+    // Orphan worktree sweep: removes dead-PID orphan, keeps live-PID worktree!
+    const wtDead = await createTempWorktree({ repoRoot: repoDir, baseCommit: snap.commitSha, runId: 'dead1', slot: 'a', tmpBase: customTmp });
+    const wtLive = await createTempWorktree({ repoRoot: repoDir, baseCommit: snap.commitSha, runId: 'live1', slot: 'b', tmpBase: customTmp });
+    wtList.push(wtDead, wtLive);
+    await fs.writeFile(getWorktreeMetaPath(wtDead), JSON.stringify({ pid: 999999, repoRoot: repoDir, wtPath: wtDead, linkedDeps: [] }), 'utf8');
+
+    const swept = await sweepOrphanWorktrees({ tmpBase: customTmp, isPidAlive: (pid) => pid !== 999999 });
+    assert.equal(swept.sweptCount, 1);
+    assert.equal(swept.sweptPaths[0], wtDead);
+    await assert.rejects(() => fs.stat(wtDead));
+    assert.ok((await fs.stat(wtLive)).isDirectory());
+  } finally {
+    for (const wt of wtList) {
+      await removeWorktreeSafe(repoDir, wt, { tmpBase: customTmp }).catch(() => {});
+    }
+    await fs.rm(customTmp, { recursive: true, force: true });
+    await fs.rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('supports Judge A vs B reusing live-reviewer model via pi.events, Capture Winner as ADR, persisted summary card, and usage reporting', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const cards = [];
+  const panels = [];
+  const usages = [];
+  const eventBus = new Map();
+  const adrHandoffs = [];
+
+  const events = {
+    on(ch, fn) {
+      if (!eventBus.has(ch)) eventBus.set(ch, []);
+      eventBus.get(ch).push(fn);
+      return () => {};
+    },
+    emit(ch, data) {
+      for (const fn of eventBus.get(ch) || []) fn(data);
+    },
+  };
+  events.on('pi-decision-capture:open', (payload) => {
+    payload.ack?.();
+    adrHandoffs.push(payload.prefill);
+  });
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    panel: async (_ctx, p) => { panels.push(p); },
+    card: async (_ctx, c) => { cards.push(c); },
+    form: async () => ({
+      modelA: 'gpu-a/coder',
+      modelB: 'gpu-a/coder',
+      thinkingA: 'low',
+      thinkingB: 'high',
+      task: 'Optimize parser',
+      verifyCmd: '',
+      bootstrap: 'none',
+      executionMode: 'sequential',
+      timeoutSec: '180',
+    }),
+  };
+
+  try {
+    const fakePi = createFakePi();
+    fakePi.events = events;
+    fakePi.appendUsage = (u) => usages.push(u);
+
+    const modelsCalled = [];
+    const ext = createWorktreeBakeoffExtension({
+      gitOps: {
+        inspectGitRepo: async () => ({
+          isGitRepo: true,
+          hasHead: true,
+          repoRoot: 'C:\\fake\\repo',
+          baseCommit: '1234567890abcdef',
+          baseBranch: 'main',
+          dirtyCount: 0,
+          untrackedCount: 0,
+        }),
+        loadBakeoffProjectConfig: async () => ({}),
+        createTempWorktree: async ({ slot }) => path.join(os.tmpdir(), 'pi-bakeoff', `judge-${slot}`),
+        captureWorktreeDiff: async () => ({
+          hasChanges: true,
+          files: [{ file: 'parser.js', insertions: 8, deletions: 2 }],
+          insertions: 8,
+          deletions: 2,
+          text: 'diff --git a/parser.js b/parser.js\n+fast();',
+          truncated: false,
+          byteLength: 42,
+        }),
+        applyWinnerAsBranch: async () => ({ branchName: 'bakeoff/optimize-parser-b', commitSha: 'abcdef123456' }),
+        applyWinnerAsPatch: async () => ({ patchBytes: 42 }),
+        removeWorktreeSafe: async () => ({ removed: true, pruned: true }),
+        sweepOrphanWorktrees: async () => ({ sweptCount: 0, sweptPaths: [] }),
+      },
+      runContenderAgent: async ({ model, thinking, noTools, onEvent }) => {
+        modelsCalled.push({ model, thinking, noTools: Boolean(noTools) });
+        onEvent(JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: noTools ? 'Winner: Model B (cleaner edge handling)' : 'Done' }],
+            usage: { input: 60, output: 30, totalTokens: 90 },
+          },
+        }), 100);
+        return { status: 'done', error: '', totalMs: 120 };
+      },
+    });
+
+    const ctx = {
+      cwd: process.cwd(),
+      model: { provider: 'gpu-a', id: 'coder' },
+      ui: { notify: () => {}, setStatus: () => {}, confirm: async () => true },
+    };
+
+    ext(fakePi);
+    // Simulate pi-live-reviewer broadcasting its configured reviewer model over pi.events.
+    events.emit('pi-live-reviewer:model', { reviewerModel: 'gpu-b/reviewer-judge' });
+
+    await fakePi.emit('session_start', {}, ctx);
+    await fakePi.commands.get('bakeoff').handler('', ctx);
+
+    // Same-model thinking bakeoff ran low vs high, posted persisted summary card, and reported usage!
+    assert.deepEqual(modelsCalled.slice(0, 2), [
+      { model: 'gpu-a/coder', thinking: 'low', noTools: false },
+      { model: 'gpu-a/coder', thinking: 'high', noTools: false },
+    ]);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].blocks[0].component, 'items');
+    assert.equal(cards[0].blocks[0].props.items.length, 2);
+    assert.equal(usages.length, 2);
+
+    // Judge A vs B reuses live-reviewer's model via pi.events and reports usage!
+    await fakePi.commands.get('bakeoff-judge').handler('', ctx);
+    assert.equal(modelsCalled[2].model, 'gpu-b/reviewer-judge');
+    assert.equal(modelsCalled[2].noTools, true);
+    assert.match(panels[panels.length - 1].body.data.judge.text, /Winner: Model B/);
+    assert.equal(usages.length, 3);
+    assert.equal(usages[2].kind, 'worktree-bakeoff-judge');
+
+    // Capture Winner as ADR emits pre-filled handoff to pi-decision-capture!
+    await fakePi.commands.get('bakeoff-capture-adr').handler('b', ctx);
+    assert.equal(adrHandoffs.length, 1);
+    assert.equal(adrHandoffs[0].format, 'adr');
+    assert.match(adrHandoffs[0].why, /Model B/);
+    assert.match(adrHandoffs[0].why, /Winner: Model B/);
   } finally {
     globalThis.pichamber = savedPiChamber;
   }

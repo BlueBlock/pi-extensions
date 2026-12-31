@@ -1,6 +1,7 @@
 /**
- * Git worktree isolation, dirty-repo readiness guard, diff capture, branch/patch
- * apply, and Windows-safe worktree removal for pi-worktree-bakeoff.
+ * Git worktree isolation, dependency bootstrap junctions/symlinks, dirty-tree
+ * snapshot commits (`git stash create`), diff capture, branch/patch apply,
+ * orphan metadata sweep, and Windows-safe worktree removal for pi-worktree-bakeoff.
  */
 
 import * as crypto from 'node:crypto';
@@ -14,6 +15,8 @@ import { MAX_DIFF_BYTES_PER_SLOT, capUnifiedDiff, parseNumstat } from './bakeoff
 const execFileAsync = promisify(execFile);
 
 export const BAKEOFF_TMP_NAMESPACE = 'pi-bakeoff';
+export const DEFAULT_BOOTSTRAP_LINK_DIRS = Object.freeze(['node_modules', '.venv', 'venv']);
+export const META_FILE_SUFFIX = '.pi-bakeoff-meta.json';
 
 export function getBakeoffTempRoot(tmpBase = os.tmpdir()) {
   return path.resolve(tmpBase, BAKEOFF_TMP_NAMESPACE);
@@ -29,6 +32,17 @@ export function isSafeBakeoffWorktreePath(targetPath, tmpBase = os.tmpdir()) {
   const resolved = path.resolve(targetPath);
   const rel = path.relative(root, resolved);
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+export function getWorktreeMetaPath(wtPath) {
+  return `${path.resolve(wtPath)}${META_FILE_SUFFIX}`;
+}
+
+function isSafeLinkDirName(name) {
+  const s = String(name || '').trim();
+  if (!s || s === '.' || s === '..' || s === '.git') return false;
+  if (s.includes('/') || s.includes('\\') || s.includes(':')) return false;
+  return true;
 }
 
 export async function execGit(cwd, args, { timeout = 15_000, env = process.env } = {}) {
@@ -114,7 +128,7 @@ export function evaluateRepoReadiness({
       ready: false,
       needsConfirm: true,
       reason: 'dirty_working_tree',
-      message: `Primary working tree has ${dirtyCount} modified and ${untrackedCount} untracked file(s). Isolated worktrees branch from HEAD and will NOT include uncommitted edits (and Apply Patch requires a clean tree).`,
+      message: `Primary working tree has ${dirtyCount} modified and ${untrackedCount} untracked file(s). You can branch both worktrees from an anonymous snapshot of tracked uncommitted edits (git stash create) or from clean HEAD.`,
     };
   }
   return {
@@ -123,6 +137,28 @@ export function evaluateRepoReadiness({
     reason: totalDirty > 0 ? 'dirty_confirmed' : 'clean',
     message: '',
   };
+}
+
+/**
+ * Load optional repo-local `.pi/bakeoff.json` (`{ setupCmd, verifyCmd, bootstrap, linkDirs }`).
+ */
+export async function loadBakeoffProjectConfig(repoRoot) {
+  if (!repoRoot) return {};
+  try {
+    const raw = await fs.readFile(path.join(repoRoot, '.pi', 'bakeoff.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return {
+      setupCmd: typeof parsed.setupCmd === 'string' ? parsed.setupCmd.trim().slice(0, 500) : '',
+      verifyCmd: typeof parsed.verifyCmd === 'string' ? parsed.verifyCmd.trim().slice(0, 500) : '',
+      bootstrap: parsed.bootstrap === 'link-deps' ? 'link-deps' : (parsed.bootstrap === 'none' ? 'none' : ''),
+      linkDirs: Array.isArray(parsed.linkDirs)
+        ? parsed.linkDirs.map((d) => String(d || '').trim()).filter(isSafeLinkDirName).slice(0, 8)
+        : [],
+    };
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -194,7 +230,34 @@ export async function inspectGitRepo(cwd) {
 }
 
 /**
- * Create an isolated detached temp worktree under `os.tmpdir()/pi-bakeoff/<runId>-<slot>`.
+ * Create an anonymous snapshot commit of tracked uncommitted changes using
+ * `git stash create` without modifying the working tree or stash stack.
+ * Returns `{ commitSha, usedSnapshot }` (`commitSha` is '' if no tracked edits exist).
+ */
+export async function createDirtySnapshotCommit(repoRoot) {
+  try {
+    const { stdout } = await execGit(repoRoot, ['stash', 'create', 'pi-bakeoff-snapshot'], { timeout: 15_000 });
+    const sha = stdout.trim();
+    if (sha) return { commitSha: sha, usedSnapshot: true };
+  } catch {
+    // Fall back to HEAD when stash create fails or has nothing to snapshot.
+  }
+  return { commitSha: '', usedSnapshot: false };
+}
+
+async function writeWorktreeMeta(wtPath, meta, tmpBase = os.tmpdir()) {
+  const metaPath = getWorktreeMetaPath(wtPath);
+  if (!isSafeBakeoffWorktreePath(metaPath, tmpBase)) return;
+  try {
+    await fs.writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  } catch {
+    // Best-effort metadata for crash recovery.
+  }
+}
+
+/**
+ * Create an isolated detached temp worktree under `os.tmpdir()/pi-bakeoff/<runId>-<slot>`
+ * and record orphan-sweep metadata beside it.
  */
 export async function createTempWorktree({ repoRoot, baseCommit, runId, slot, tmpBase = os.tmpdir() }) {
   const root = getBakeoffTempRoot(tmpBase);
@@ -206,17 +269,126 @@ export async function createTempWorktree({ repoRoot, baseCommit, runId, slot, tm
     throw new Error(`Refusing unsafe worktree path: ${wtPath}`);
   }
   await execGit(repoRoot, ['worktree', 'add', '--detach', wtPath, baseCommit], { timeout: 30_000 });
+  await writeWorktreeMeta(wtPath, {
+    pid: process.pid,
+    repoRoot,
+    wtPath,
+    linkedDeps: [],
+    createdAt: Date.now(),
+  }, tmpBase);
   return wtPath;
 }
 
 /**
- * Capture tracked + untracked changes inside a contender's temp worktree
- * without touching the primary repository.
+ * Safely link existing top-level untracked dependency folders (such as
+ * `node_modules` or `.venv`) from `repoRoot` into a temp worktree using
+ * directory junctions on Windows (no admin needed) or symlinks on POSIX.
+ * Updates orphan-sweep metadata so links are always unlinked before removal.
  */
-export async function captureWorktreeDiff({ wtPath, baseCommit, maxDiffBytes = MAX_DIFF_BYTES_PER_SLOT }) {
-  // Stage all working tree changes (including new untracked files) inside the
-  // isolated temp worktree so numstat + unified diff capture everything accurately.
-  await execGit(wtPath, ['add', '-A'], { timeout: 20_000 });
+export async function bootstrapWorktreeDeps({
+  repoRoot,
+  wtPath,
+  linkDirs = DEFAULT_BOOTSTRAP_LINK_DIRS,
+  tmpBase = os.tmpdir(),
+} = {}) {
+  const linked = [];
+  if (!repoRoot || !wtPath || !isSafeBakeoffWorktreePath(wtPath, tmpBase)) return linked;
+
+  const dirs = (Array.isArray(linkDirs) && linkDirs.length > 0 ? linkDirs : DEFAULT_BOOTSTRAP_LINK_DIRS)
+    .filter(isSafeLinkDirName);
+
+  for (const name of dirs) {
+    const src = path.join(repoRoot, name);
+    const dest = path.join(wtPath, name);
+    try {
+      const srcStat = await fs.stat(src);
+      if (!srcStat.isDirectory()) continue;
+    } catch {
+      continue; // Source dependency dir does not exist in primary repo.
+    }
+
+    // Never overwrite anything already present in the worktree.
+    try {
+      await fs.lstat(dest);
+      continue;
+    } catch {}
+
+    // Never link a git-tracked directory.
+    try {
+      const { stdout } = await execGit(wtPath, ['ls-files', '--', name], { timeout: 5000 });
+      if (stdout.trim()) continue;
+    } catch {}
+
+    try {
+      await fs.symlink(src, dest, process.platform === 'win32' ? 'junction' : 'dir');
+      linked.push(name);
+    } catch {
+      // Non-fatal; verifyCmd still runs with whatever is available.
+    }
+  }
+
+  if (linked.length > 0) {
+    await writeWorktreeMeta(wtPath, {
+      pid: process.pid,
+      repoRoot,
+      wtPath,
+      linkedDeps: linked,
+      createdAt: Date.now(),
+    }, tmpBase);
+  }
+  return linked;
+}
+
+/**
+ * Unlink any bootstrapped dependency junctions/symlinks inside `wtPath`
+ * BEFORE git worktree removal or recursive `fs.rm` so primary repo dependency
+ * directories are NEVER traversed or deleted.
+ */
+export async function unlinkBootstrappedDeps(wtPath, linkedDeps = [], { tmpBase = os.tmpdir() } = {}) {
+  if (!wtPath || !isSafeBakeoffWorktreePath(wtPath, tmpBase)) return [];
+  const names = [...new Set([
+    ...(Array.isArray(linkedDeps) ? linkedDeps : []),
+    ...DEFAULT_BOOTSTRAP_LINK_DIRS,
+  ].filter(isSafeLinkDirName))];
+
+  const unlinked = [];
+  for (const name of names) {
+    const dest = path.join(wtPath, name);
+    try {
+      const st = await fs.lstat(dest);
+      if (!st.isSymbolicLink()) continue;
+      try {
+        await fs.unlink(dest);
+      } catch {
+        await fs.rmdir(dest);
+      }
+      unlinked.push(name);
+    } catch {
+      // Not present or already removed.
+    }
+  }
+  return unlinked;
+}
+
+async function stageWorktreeExcludingLinks(wtPath, linkedDeps = []) {
+  const safeExcludes = (Array.isArray(linkedDeps) ? linkedDeps : []).filter(isSafeLinkDirName);
+  const args = safeExcludes.length > 0
+    ? ['add', '-A', '--', '.', ...safeExcludes.map((d) => `:!${d}`)]
+    : ['add', '-A'];
+  await execGit(wtPath, args, { timeout: 20_000 });
+}
+
+/**
+ * Capture tracked + untracked changes inside a contender's temp worktree
+ * without touching the primary repository or staging linked dependency dirs.
+ */
+export async function captureWorktreeDiff({
+  wtPath,
+  baseCommit,
+  linkedDeps = [],
+  maxDiffBytes = MAX_DIFF_BYTES_PER_SLOT,
+}) {
+  await stageWorktreeExcludingLinks(wtPath, linkedDeps);
   const [{ stdout: numstatOut }, { stdout: diffOut }] = await Promise.all([
     execGit(wtPath, ['diff', '--cached', '--numstat', baseCommit], { timeout: 20_000 }),
     execGit(wtPath, ['diff', '--cached', '--no-color', '--unified=3', baseCommit], { timeout: 20_000 }),
@@ -244,7 +416,6 @@ export async function resolveUniqueBakeoffBranch(repoRoot, slug, slot) {
     const candidate = i === 1 ? base : `${base}-${i}`;
     try {
       await execGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${candidate}`]);
-      // Branch exists; try next suffix.
     } catch {
       return candidate;
     }
@@ -275,16 +446,14 @@ async function resolveCommitIdentityArgs(repoRoot) {
  * named branch `bakeoff/<slug>-a|b` in the primary repository WITHOUT modifying
  * the primary working tree or current checked-out branch.
  */
-export async function applyWinnerAsBranch({ repoRoot, wtPath, baseCommit, slug, slot, model, task }) {
-  await execGit(wtPath, ['add', '-A'], { timeout: 20_000 });
+export async function applyWinnerAsBranch({ repoRoot, wtPath, baseCommit, slug, slot, model, task, linkedDeps = [] }) {
+  await stageWorktreeExcludingLinks(wtPath, linkedDeps);
   const { stdout: diffVsBase } = await execGit(wtPath, ['diff', '--cached', '--name-only', baseCommit]);
   if (!diffVsBase.trim()) {
     throw new Error('Winner worktree has no changes to commit.');
   }
 
   const branchName = await resolveUniqueBakeoffBranch(repoRoot, slug, slot);
-  // Only create a new commit if there are staged working-tree changes on top of
-  // wtPath HEAD (in case the agent already created a commit inside the worktree).
   const { stdout: stagedOnHead } = await execGit(wtPath, ['diff', '--cached', '--name-only', 'HEAD']);
   if (stagedOnHead.trim()) {
     const identityArgs = await resolveCommitIdentityArgs(repoRoot);
@@ -304,14 +473,13 @@ export async function applyWinnerAsBranch({ repoRoot, wtPath, baseCommit, slug, 
  * Apply the winner's changes as a patch onto the primary working tree.
  * Always dry-runs `git apply --check` first so a conflict never leaves partial edits.
  */
-export async function applyWinnerAsPatch({ repoRoot, wtPath, baseCommit }) {
-  await execGit(wtPath, ['add', '-A'], { timeout: 20_000 });
+export async function applyWinnerAsPatch({ repoRoot, wtPath, baseCommit, linkedDeps = [] }) {
+  await stageWorktreeExcludingLinks(wtPath, linkedDeps);
   const { stdout: patch } = await execGit(wtPath, ['diff', '--cached', '--binary', baseCommit], { timeout: 20_000 });
   if (!patch.trim()) {
     throw new Error('Winner worktree has no changes to apply.');
   }
 
-  // Dry-run check before touching the primary working tree.
   await execGitWithStdin(repoRoot, ['apply', '--check', '--whitespace=nowarn'], patch, { timeout: 20_000 });
   await execGitWithStdin(repoRoot, ['apply', '--whitespace=nowarn'], patch, { timeout: 20_000 });
   return { patchBytes: Buffer.byteLength(patch, 'utf8') };
@@ -325,14 +493,22 @@ function delay(ms) {
 }
 
 /**
- * Guaranteed Windows-safe worktree removal with retry backoff + prune fallback.
+ * Guaranteed Windows-safe worktree removal with junction unlinking, retry
+ * backoff, metadata cleanup, and prune fallback.
  * Never touches any path outside `os.tmpdir()/pi-bakeoff`.
  */
-export async function removeWorktreeSafe(repoRoot, wtPath, { tmpBase = os.tmpdir(), retryDelaysMs = [150, 400, 800] } = {}) {
+export async function removeWorktreeSafe(repoRoot, wtPath, {
+  tmpBase = os.tmpdir(),
+  linkedDeps = [],
+  retryDelaysMs = [150, 400, 800],
+} = {}) {
   if (!wtPath) return { removed: true, pruned: false };
   if (!isSafeBakeoffWorktreePath(wtPath, tmpBase)) {
     throw new Error(`Refusing to remove non-bakeoff path: ${wtPath}`);
   }
+
+  // Always unlink junctions/symlinks BEFORE removing the worktree directory!
+  await unlinkBootstrappedDeps(wtPath, linkedDeps, { tmpBase });
 
   let removed = false;
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
@@ -356,6 +532,11 @@ export async function removeWorktreeSafe(repoRoot, wtPath, { tmpBase = os.tmpdir
     }
   }
 
+  const metaPath = getWorktreeMetaPath(wtPath);
+  if (isSafeBakeoffWorktreePath(metaPath, tmpBase)) {
+    await fs.rm(metaPath, { force: true }).catch(() => {});
+  }
+
   let pruned = false;
   if (repoRoot) {
     try {
@@ -367,4 +548,59 @@ export async function removeWorktreeSafe(repoRoot, wtPath, { tmpBase = os.tmpdir
   }
 
   return { removed, pruned };
+}
+
+export function defaultIsPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  if (num === process.pid) return true;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Sweep dead-PID orphan bakeoff worktrees from `os.tmpdir()/pi-bakeoff`.
+ */
+export async function sweepOrphanWorktrees({
+  tmpBase = os.tmpdir(),
+  isPidAlive = defaultIsPidAlive,
+} = {}) {
+  const root = getBakeoffTempRoot(tmpBase);
+  let entries = [];
+  try {
+    entries = await fs.readdir(root);
+  } catch {
+    return { sweptCount: 0, sweptPaths: [] };
+  }
+
+  const sweptPaths = [];
+  for (const name of entries) {
+    if (!name.endsWith(META_FILE_SUFFIX)) continue;
+    const metaPath = path.join(root, name);
+    if (!isSafeBakeoffWorktreePath(metaPath, tmpBase)) continue;
+    try {
+      const raw = await fs.readFile(metaPath, 'utf8');
+      const meta = JSON.parse(raw);
+      if (!meta || typeof meta !== 'object') continue;
+      if (isPidAlive(meta.pid)) continue;
+      const targetWt = String(meta.wtPath || '').trim();
+      if (targetWt && isSafeBakeoffWorktreePath(targetWt, tmpBase)) {
+        await removeWorktreeSafe(meta.repoRoot || '', targetWt, {
+          tmpBase,
+          linkedDeps: Array.isArray(meta.linkedDeps) ? meta.linkedDeps : [],
+        });
+        sweptPaths.push(targetWt);
+      } else {
+        await fs.rm(metaPath, { force: true }).catch(() => {});
+      }
+    } catch {
+      // Ignore corrupt or concurrently removed meta files.
+    }
+  }
+
+  return { sweptCount: sweptPaths.length, sweptPaths };
 }

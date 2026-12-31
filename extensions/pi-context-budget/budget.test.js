@@ -197,3 +197,89 @@ test('recovers from session_compact_failed so the Compact button never stays wed
     globalThis.pichamber = savedPiChamber;
   }
 });
+
+test('computes Top 5 context hogs, KV cache hit efficiency, and combines quick compact presets', async () => {
+  const budget = computeContextBudget({
+    systemPrompt: 'sys',
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'tc1', name: 'read', arguments: { path: 'src/huge.js' } },
+          { type: 'toolCall', id: 'tc2', name: 'bash', arguments: { command: 'npm test' } },
+        ],
+        usage: { input: 2000, cacheRead: 8000, cacheWrite: 0, output: 100, totalTokens: 10100 },
+      },
+      { role: 'toolResult', toolCallId: 'tc1', toolName: 'read', content: 'x'.repeat(4000) },
+      { role: 'toolResult', toolCallId: 'tc2', toolName: 'bash', content: 'y'.repeat(1600) },
+      { role: 'toolResult', toolName: 'grep', content: 'z'.repeat(800) },
+      { role: 'toolResult', toolName: 'ls', content: 'w'.repeat(400) },
+      { role: 'toolResult', toolName: 'find', content: 'v'.repeat(200) },
+      { role: 'toolResult', toolName: 'tiny', content: 'a'.repeat(40) },
+    ],
+    contextWindow: 32000,
+  });
+
+  assert.equal(budget.kvCache.hitPercent, 80);
+  assert.equal(budget.kvCache.cacheRead, 8000);
+  assert.equal(budget.topHogs.length, 5);
+  assert.equal(budget.topHogs[0].toolName, 'read');
+  assert.equal(budget.topHogs[0].snippet, 'src/huge.js');
+  assert.equal(budget.topHogs[1].toolName, 'bash');
+  assert.equal(budget.topHogs[1].snippet, 'npm test');
+
+  const cli = formatCliReport(budget);
+  assert.match(cli, /KV cache: 80% hit/);
+  assert.match(cli, /Top context hogs/);
+  assert.match(cli, /src\/huge\.js/);
+
+  // Verify panel renders KV cache row + Top 5 hogs table + /context-compact preset form.
+  const savedPiChamber = globalThis.pichamber;
+  const panels = [];
+  let compactInstructionsSeen = '';
+  let compactFormFields = null;
+  globalThis.pichamber = {
+    apiVersion: 1,
+    panel: async (_ctx, p) => { panels.push(p); },
+    control: async () => {},
+    form: async (_ctx, _title, fields) => {
+      compactFormFields = fields;
+      return {
+        preset: fields[0].options[1],
+        instructions: 'Also keep PR #42 link.',
+      };
+    },
+  };
+
+  try {
+    const pi = createFakePi();
+    contextBudgetExtension(pi);
+    const ctx = {
+      model: { contextWindow: 32000 },
+      sessionManager: {
+        buildSessionContext: () => ({
+          messages: [
+            { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'app.js' } }], usage: { input: 1000, cacheRead: 9000, totalTokens: 10000 } },
+            { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: 'x'.repeat(2000) },
+          ],
+        }),
+      },
+      compact: ({ customInstructions }) => { compactInstructionsSeen = customInstructions; },
+      ui: { notify: () => {} },
+    };
+
+    await pi.commands.get('context').handler('', ctx);
+    const latest = panels[panels.length - 1];
+    const kvRows = latest.body.blocks.find((b) => b.component === 'kv').props.rows;
+    assert.ok(kvRows.some((r) => r.label === 'KV cache' && r.value.includes('90% hit')));
+    assert.ok(latest.body.blocks.some((b) => b.component === 'section' && /Top 5 context hogs/.test(b.props.title)));
+
+    await pi.commands.get('context-compact').handler('', ctx);
+    assert.equal(compactFormFields[0].id, 'preset');
+    assert.equal('defaultValue' in compactFormFields[0], false);
+    assert.match(compactInstructionsSeen, /Preserve exact modified file paths/);
+    assert.match(compactInstructionsSeen, /Also keep PR #42 link/);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+  }
+});

@@ -5,7 +5,12 @@ import * as path from 'node:path';
 import test from 'node:test';
 
 import decisionCaptureExtension, { ENTRY_TYPE } from './index.js';
-import { buildDecisionEntry } from './lib/decision.js';
+import {
+  appendRuleToAgentsMarkdown,
+  buildDecisionEntry,
+  computeNextAdrNumber,
+  parseDecisionMarkdownFile,
+} from './lib/decision.js';
 
 test('formats Deferred/Won\'t-Do entry with all three required fields', () => {
   const entry = buildDecisionEntry({
@@ -132,14 +137,14 @@ test('persists entries across session reload and avoids silent same-day file ove
       ui: { notify: (msg, type) => notices.push({ msg, type }) },
     };
 
-    // Session 1: create and save decision A.
+    // Session 1: create and save a Deferred decision (verifies same-day collision avoidance).
     const pi1 = makeFakePi();
     decisionCaptureExtension(pi1);
     await pi1.emit('session_start', {}, ctx);
 
     formAnswer = {
-      format: 'adr',
-      status: 'Accepted',
+      format: 'deferred',
+      status: 'Deferred',
       title: 'Use SQLite',
       why: 'Embedded zero-ops persistence',
       alternative: 'Flat JSON files',
@@ -170,8 +175,8 @@ test('persists entries across session reload and avoids silent same-day file ove
     await pi2.emit('session_start', {}, ctx);
 
     formAnswer = {
-      format: 'adr',
-      status: 'Accepted',
+      format: 'deferred',
+      status: 'Deferred',
       title: 'Use SQLite',
       why: 'Updated rationale after reload',
       alternative: 'Flat JSON files',
@@ -199,6 +204,129 @@ test('persists entries across session reload and avoids silent same-day file ove
     const lastCard = cards[cards.length - 1];
     assert.equal(lastCard.id, 'decision-use-sqlite-2');
     assert.equal(lastCard.actions[0].args, 'use-sqlite-2');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('supports auto-numbered ADRs (0001-*.md), 1-click Append to AGENTS.md, /capture list, and pi.events prefill handoff', async () => {
+  assert.equal(computeNextAdrNumber(['0001-first.md', '0004-fourth.md', '2026-12-30-note.md']), 5);
+
+  const appended1 = appendRuleToAgentsMarkdown('# AGENTS.md\n\n## Layout\n- src/\n', '### No CDNs\n- **Rule:** Inline assets');
+  assert.equal(appended1.alreadyPresent, false);
+  assert.match(appended1.content, /## Decisions & Rules\n\n### No CDNs/);
+  // Idempotent on repeat.
+  const appendedDup = appendRuleToAgentsMarkdown(appended1.content, '### No CDNs\n- **Rule:** Inline assets');
+  assert.equal(appendedDup.alreadyPresent, true);
+
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-decision-v11-'));
+  const cards = [];
+  const formsSeen = [];
+  let formAnswer = null;
+  const eventHandlers = new Map();
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    form: async (_ctx, _title, fields) => {
+      formsSeen.push(fields);
+      return formAnswer;
+    },
+    card: async (_ctx, c) => { cards.push(c); },
+  };
+
+  try {
+    const commands = new Map();
+    const fakePi = {
+      on: () => {},
+      registerCommand: (name, spec) => commands.set(name, spec),
+      appendEntry: () => {},
+      events: {
+        on: (ch, fn) => {
+          if (!eventHandlers.has(ch)) eventHandlers.set(ch, []);
+          eventHandlers.get(ch).push(fn);
+        },
+        emit: (ch, data) => {
+          for (const fn of eventHandlers.get(ch) || []) fn(data);
+        },
+      },
+    };
+    decisionCaptureExtension(fakePi);
+
+    const ctx = {
+      cwd: tmpDir,
+      ui: { notify: () => {}, confirm: async () => true },
+    };
+
+    // 1. Auto-numbered ADRs (`0001-*.md`, `0002-*.md`).
+    formAnswer = {
+      format: 'adr',
+      status: 'Accepted',
+      title: 'Use pure ESM',
+      why: 'Zero build step',
+      alternative: 'TypeScript transpiler',
+      revisitTrigger: 'If bundle grows past 50 files',
+    };
+    await commands.get('capture').handler('', ctx);
+    await commands.get('capture-save').handler('use-pure-esm', ctx);
+    const adr1Path = path.join(tmpDir, '.pi', 'decisions', '0001-use-pure-esm.md');
+    const adr1Content = await fs.readFile(adr1Path, 'utf8');
+    assert.match(adr1Content, /# Use pure ESM/);
+    const parsedAdr = parseDecisionMarkdownFile('0001-use-pure-esm.md', adr1Content);
+    assert.equal(parsedAdr.format, 'adr');
+    assert.equal(parsedAdr.raw.revisitTrigger, 'If bundle grows past 50 files');
+
+    formAnswer = {
+      format: 'adr',
+      status: 'Proposed',
+      title: 'Adopt WAL mode',
+      why: 'Concurrent readers',
+      alternative: 'Journal mode',
+      revisitTrigger: 'Never',
+    };
+    await commands.get('capture').handler('', ctx);
+    await commands.get('capture-save').handler('adopt-wal-mode', ctx);
+    assert.ok((await fs.stat(path.join(tmpDir, '.pi', 'decisions', '0002-adopt-wal-mode.md'))).isFile());
+
+    // 2. Rule format gets Append to AGENTS.md card action and writes cleanly under `## Decisions & Rules`.
+    formAnswer = {
+      format: 'rule',
+      status: 'Accepted',
+      title: 'Zero third-party CDNs',
+      why: 'Works offline',
+      alternative: 'Inline CSS/JS in panel-html.js',
+      revisitTrigger: 'Explicit override',
+    };
+    await commands.get('capture').handler('', ctx);
+    const ruleCard = cards[cards.length - 1];
+    assert.ok(ruleCard.actions.some((a) => a.command === 'capture-append-agents'));
+    await commands.get('capture-append-agents').handler('zero-third-party-cdns', ctx);
+    const agentsMd = await fs.readFile(path.join(tmpDir, 'AGENTS.md'), 'utf8');
+    assert.match(agentsMd, /## Decisions & Rules/);
+    assert.match(agentsMd, /### Zero third-party CDNs/);
+
+    // 3. `/capture list` scans `.pi/decisions/*.md` and emits a table card!
+    await commands.get('capture').handler('list', ctx);
+    const listCard = cards[cards.length - 1];
+    assert.equal(listCard.id, 'decision-list');
+    assert.equal(listCard.blocks[0].component, 'table');
+    assert.equal(listCard.blocks[0].props.rows.length, 2);
+
+    // 4. Cross-extension `pi-decision-capture:open` event opens pre-filled form!
+    let acked = false;
+    formAnswer = undefined;
+    fakePi.events.emit('pi-decision-capture:open', {
+      ctx,
+      prefill: { format: 'adr', status: 'Accepted', title: 'Bakeoff winner: parser', why: 'Model B passed tests' },
+      ack: () => { acked = true; },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(acked, true);
+    const handoffFields = formsSeen[formsSeen.length - 1];
+    assert.equal(handoffFields.find((f) => f.id === 'format').initial, 'adr');
+    assert.equal(handoffFields.find((f) => f.id === 'title').initial, 'Bakeoff winner: parser');
+    assert.equal(handoffFields.find((f) => f.id === 'why').initial, 'Model B passed tests');
   } finally {
     globalThis.pichamber = savedPiChamber;
     await fs.rm(tmpDir, { recursive: true, force: true });

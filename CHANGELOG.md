@@ -2,6 +2,33 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Feature Upgrades Across All Extensions
+
+- **`pi-live-reviewer` (`1.1.0`):**
+  - Added **Review Scope Switcher** (`working` / `staged` / `branch` vs base auto-detecting `origin/HEAD`, `main`, or `master`), `/live-review-scope`, and **Review branch (Pre-PR)** (`/live-review-branch`) in the composer menu and panel toolbar.
+  - Upgraded **Configure…** with a prioritized model dropdown (separate-provider models listed first + optional custom override) and configurable reviewer `--thinking` level (`default` / `off` / `low` / `medium` / `high`).
+  - Upgraded Critical chat cards to clickable `items` blocks opening the Live Reviewer panel directly at the selected finding's detail view (`pichamber.onItem`) with syntax-colored diff hunks, `New` / `Still open` delta badges, collapsible `Resolved since last review ✓` list, **Draft in composer** (`/live-review-draft`), and **Suppress in repo rules** (`/live-review-suppress`).
+  - Streamed live `read_only_tools` inspection steps (`tool_execution_start` / `tool_execution_end`) into the panel and registered a native `pi-live-reviewer` message renderer (`pi.registerMessageRenderer`).
+  - Expanded built-in toggleable rule packs from 6 to **10** (adding **Docker / CI / IaC**, **SQL / Migrations**, **C / C++**, and **Bash / Shell** — still zero extra tokens unless matching files appear in the diff).
+  - Broadcast reviewer model selection over `pi.events` for cross-extension Judge reuse and reported child usage to Pi's session ledger.
+- **`pi-worktree-bakeoff` (`1.1.0`):**
+  - Added optional **worktree dependency bootstrap** (`link-deps`: Windows junctions / POSIX symlinks for existing top-level `node_modules` / `.venv`, excluded from `git add -A` diff capture and safely unlinked prior to worktree removal so host dependencies are never modified or deleted) plus repo-local `.pi/bakeoff.json` (`setupCmd`, `verifyCmd`, `bootstrap`, `linkDirs`).
+  - Added **dirty working-tree snapshot base** using anonymous `git stash create` commits so both worktrees can include tracked uncommitted edits without touching the working tree or stash stack.
+  - Added **Judge A vs B** (`/bakeoff-judge`, automatically reusing `pi-live-reviewer`'s model over `pi.events` when available) and **Capture Winner as ADR** (`/bakeoff-capture-adr`, handing off pre-filled ADR fields to `pi-decision-capture`).
+  - Added model dropdowns, per-contender `--thinking` levels (supporting same-model thinking bakeoffs), per-file diff tabs, list-then-detail full-width inspection (`pichamber.onItem`), persisted chat summary cards (`pichamber.card`), and dead-PID orphan worktree cleanup on `session_start` and `/bakeoff cleanup`.
+- **`pi-model-compare` (`1.1.0`):**
+  - Added model dropdown slots (2–4 models) with per-slot `--thinking`, **Blind A/B mode** (masking model names as `Candidate 1..N` until **Reveal & Pick Winner** via `/compare-reveal`), **Copy**, **Load into composer** (`/compare-load-composer`), and optional **Judge summary** (`/compare-judge`).
+- **`pi-context-budget` (`1.1.0`):**
+  - Added **Top 5 Context Hogs** table (correlating `toolCall` arguments to largest tool results), **KV cache efficiency** hit-rate row (`cacheRead` vs `input + cacheWrite`), and quick compaction presets in `/context-compact`.
+- **`pi-decision-capture` (`1.1.0`):**
+  - Added auto-numbered ADRs (`0001-<slug>.md`, safely ignoring `YYYY-MM-DD-*` dated decision files), **1-click Append to `AGENTS.md`** (`/capture-append-agents`, under `## Decisions & Rules`), `/capture list` scanning `.pi/decisions/*.md` with reopenable `/capture-edit`, and `pi.events` (`pi-decision-capture:open`) pre-filled handoff listener.
+- **`empty-assistant-guard` (`1.1.0`):**
+  - Normalized sub-package `package.json` `"name"` to `"empty-assistant-guard"` to match its folder name and sibling packages.
+- **Cross-cutting (`lib/spawn.js`):**
+  - Reported completed child-process token spend via `reportChildUsage` (`pi.appendUsage` / `ctx.sessionManager.appendUsage`) across `pi-live-reviewer`, `pi-worktree-bakeoff`, and `pi-model-compare`.
+
 ## [1.0.4] - 2026-12-30
 
 ### Security & Bug Fixes Across All 6 Extensions

@@ -1,5 +1,6 @@
 /**
- * Windows-safe Pi CLI resolution and process-tree termination helpers.
+ * Windows-safe Pi CLI resolution, child usage reporting, thinking-level flags,
+ * and process-tree termination helpers.
  *
  * On Windows, `pi` is commonly installed as `pi.cmd` -> `node pi-launcher.js` ->
  * `node <managed-cli.js>`. Spawning `pi` directly without `shell: true` throws
@@ -17,6 +18,7 @@ import { execFile, spawn } from 'node:child_process';
 const MANAGED_PKG_SEGMENTS = ['@earendil-works', 'pi-coding-agent'];
 const SAFE_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
 export const CHILD_RECURSION_ENV_KEY = 'PI_EXTENSION_CHILD';
+export const VALID_THINKING_LEVELS = Object.freeze(['default', 'off', 'low', 'medium', 'high']);
 
 export function getModelExtensionArgs(modelSpec) {
   const spec = String(modelSpec || '').trim().toLowerCase();
@@ -24,6 +26,73 @@ export function getModelExtensionArgs(modelSpec) {
     return ['-e', 'builtin:llama.cpp'];
   }
   return [];
+}
+
+export function normalizeThinkingLevel(level) {
+  const clean = String(level || '').trim().toLowerCase();
+  return VALID_THINKING_LEVELS.includes(clean) ? clean : 'default';
+}
+
+export function getThinkingArgs(level) {
+  const normalized = normalizeThinkingLevel(level);
+  if (normalized === 'default') return [];
+  return ['--thinking', normalized];
+}
+
+export function splitModelSpec(modelSpec) {
+  const raw = String(modelSpec || '').trim();
+  const idx = raw.indexOf('/');
+  if (idx > 0) {
+    return { provider: raw.slice(0, idx), model: raw.slice(idx + 1) };
+  }
+  return { provider: '', model: raw };
+}
+
+/**
+ * Record completed child-process token usage into Pi's session usage ledger.
+ * Supports both `pi.appendUsage({ kind, provider, model, usage, note })` and
+ * `ctx.sessionManager.appendUsage(kind, provider, model, usage, note)`.
+ */
+export function reportChildUsage(pi, ctx, {
+  kind = 'extension-child',
+  modelSpec = '',
+  inputTokens = 0,
+  outputTokens = 0,
+  totalTokens = 0,
+  cacheRead = 0,
+  cacheWrite = 0,
+  note = '',
+} = {}) {
+  const input = Math.max(0, Number(inputTokens) || 0);
+  const output = Math.max(0, Number(outputTokens) || 0);
+  const read = Math.max(0, Number(cacheRead) || 0);
+  const write = Math.max(0, Number(cacheWrite) || 0);
+  const total = Math.max(0, Number(totalTokens) || (input + output + read + write));
+  if (total <= 0 && input <= 0 && output <= 0) return false;
+
+  const { provider, model } = splitModelSpec(modelSpec);
+  const usage = {
+    input,
+    output,
+    cacheRead: read,
+    cacheWrite: write,
+    totalTokens: total,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+
+  try {
+    if (typeof pi?.appendUsage === 'function') {
+      pi.appendUsage({ kind, provider, model, usage, note: note || undefined });
+      return true;
+    }
+    if (typeof ctx?.sessionManager?.appendUsage === 'function') {
+      ctx.sessionManager.appendUsage(kind, provider, model, usage, note || undefined);
+      return true;
+    }
+  } catch {
+    // Usage reporting is best-effort and must never disrupt extension execution.
+  }
+  return false;
 }
 
 function pickNodeRuntime(execPath, versions) {

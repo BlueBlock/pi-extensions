@@ -70,15 +70,17 @@ export function slugifyTask(task, maxLen = 28) {
   return slug || 'task';
 }
 
-export function createContenderState({ slot, model, worktreePath = '' }) {
+export function createContenderState({ slot, model, thinking = 'default', worktreePath = '' }) {
   return {
     slot, // 'a' | 'b'
     label: slot === 'a' ? 'Model A' : 'Model B',
     model: String(model || ''),
+    thinking: String(thinking || 'default'),
     provider: extractProvider(model),
     status: 'waiting', // 'waiting' | 'working' | 'verifying' | 'done' | 'failed' | 'timeout' | 'cancelled'
     worktreePath,
     worktreeActive: Boolean(worktreePath),
+    linkedDeps: [],
     currentTool: '',
     toolCallCount: 0,
     steps: [], // latest MAX_TOOL_STEPS tool calls
@@ -310,7 +312,77 @@ export function formatCliBakeoffSummary(run) {
     lines.push('');
   }
   if (run.contenders?.some((c) => c.worktreeActive && c.diff?.hasChanges)) {
-    lines.push('Commands: /bakeoff-apply-branch a|b | /bakeoff-apply-patch a|b | /bakeoff-discard');
+    lines.push('Commands: /bakeoff-apply-branch a|b | /bakeoff-apply-patch a|b | /bakeoff-judge | /bakeoff-capture-adr a|b | /bakeoff-discard');
   }
   return lines.join('\n').trim();
+}
+
+/**
+ * Build a concise read-only judge prompt comparing both bakeoff contenders'
+ * diffs and verification results.
+ */
+export function buildJudgePrompt(run) {
+  const contenders = Array.isArray(run?.contenders) ? run.contenders : [];
+  const a = contenders[0] || {};
+  const b = contenders[1] || {};
+  const formatSlot = (c) => [
+    `## ${c.label || 'Model'}: ${c.model || ''}${c.thinking && c.thinking !== 'default' ? ` (thinking=${c.thinking})` : ''}`,
+    `- Status: ${c.status || 'unknown'} | Tools: ${c.toolCallCount || 0} | Duration: ${((c.totalMs || 0) / 1000).toFixed(2)}s | Output tokens: ${c.outputTokens || 0}`,
+    `- Verify (${run?.verifyCmd || 'none'}): ${c.verify?.status || 'skipped'}${c.verify?.exitCode !== null && c.verify?.exitCode !== undefined ? ` (exit ${c.verify.exitCode})` : ''}`,
+    ...(c.verify?.output ? ['```text', String(c.verify.output).slice(-1200), '```'] : []),
+    ...(c.error ? [`- Error: ${c.error}`] : []),
+    `- Diff stats: ${(c.diff?.files || []).length} file(s), +${c.diff?.insertions || 0}/-${c.diff?.deletions || 0}`,
+    '```diff',
+    String(c.diff?.text || '(no file changes)').slice(0, 12_000),
+    '```',
+  ].join('\n');
+
+  return [
+    'You are an impartial senior engineer judging a two-model coding bakeoff.',
+    'Compare Model A vs Model B on correctness, bugs/edge cases, security, test/verify results, and simplicity.',
+    'Return a concise markdown verdict with:',
+    '1. **Recommended Winner:** Model A, Model B, or Tie (and 1-sentence why)',
+    '2. **Key Differences & Risks:** bullet list of concrete bugs or trade-offs in A vs B',
+    '3. **Next Step:** any quick fix needed before merging the winner',
+    '',
+    `Task: ${String(run?.task || '').slice(0, 1500)}`,
+    '',
+    formatSlot(a),
+    '',
+    formatSlot(b),
+  ].join('\n');
+}
+
+/**
+ * Build pre-filled fields for `pi-decision-capture` recording why the winner
+ * was selected over the runner-up.
+ */
+export function buildWinnerAdrPayload(run, winnerSlot) {
+  const contenders = Array.isArray(run?.contenders) ? run.contenders : [];
+  const slot = String(winnerSlot || '').toLowerCase() === 'b' ? 'b' : 'a';
+  const winner = contenders.find((c) => c.slot === slot) || contenders[0];
+  const runnerUp = contenders.find((c) => c.slot !== slot) || contenders[1];
+  const taskShort = String(run?.task || 'Bakeoff task').replace(/\s+/g, ' ').trim().slice(0, 72);
+  const wLabel = winner ? `${winner.label} (${winner.model}${winner.thinking && winner.thinking !== 'default' ? `/${winner.thinking}` : ''})` : `Model ${slot.toUpperCase()}`;
+  const rLabel = runnerUp ? `${runnerUp.label} (${runnerUp.model}${runnerUp.thinking && runnerUp.thinking !== 'default' ? `/${runnerUp.thinking}` : ''})` : 'Runner-up';
+
+  const whyParts = [
+    `Selected ${wLabel} in worktree bakeoff for: ${taskShort}.`,
+    winner?.verify?.status && winner.verify.status !== 'skipped'
+      ? `Verification (${run?.verifyCmd || 'verify'}): ${winner.verify.status}.`
+      : '',
+    winner?.diff?.hasChanges
+      ? `Changed ${winner.diff.files.length} file(s) (+${winner.diff.insertions}/-${winner.diff.deletions}).`
+      : '',
+    run?.judge?.text ? `Judge notes: ${String(run.judge.text).replace(/\s+/g, ' ').trim().slice(0, 320)}` : '',
+  ].filter(Boolean);
+
+  return {
+    format: 'adr',
+    status: 'Accepted',
+    title: `Bakeoff winner: ${taskShort}`.slice(0, 96),
+    why: whyParts.join(' '),
+    alternative: `Adopt ${wLabel} implementation over ${rLabel}.`,
+    revisitTrigger: 'If production/CI regressions emerge in the chosen implementation.',
+  };
 }

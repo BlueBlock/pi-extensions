@@ -4,14 +4,15 @@
  * Zero default prompt token overhead (no LLM tools, no system-prompt hooks).
  * Spawns child `pi --mode json -p --no-session --no-tools --model <m>` processes:
  * - Sequential by default (prevents single-GPU VRAM model-swap thrashing).
- * - Optional parallel opt-in for separate LAN endpoints.
- * - Registers with PiChamber's session liveness registry so runs survive 5 idle minutes.
- * - Cleans up active child processes on `/compare-cancel` and `session_shutdown`.
- * - Renders a live sandboxed HTML panel inside PiChamber using theme CSS vars.
+ * - Model dropdown slots (2–4 models) with per-slot `--thinking`, Blind A/B
+ *   mode (Reveal & Pick Winner), Copy, Load into composer, Judge summary,
+ *   direct `pi.setModel(...)` switching, `reportChildUsage`, and clean
+ *   cancellation on `/compare-cancel` and `session_shutdown`.
  */
 
 import {
   applyPiJsonEvent,
+  buildCompareJudgePrompt,
   finalizeVariantResult,
   formatCliSummary,
   parseModelList,
@@ -19,18 +20,43 @@ import {
 import { COMPARE_PANEL_HTML, compactComparePanelData } from './lib/panel-html.js';
 import {
   CHILD_RECURSION_ENV_KEY,
+  VALID_THINKING_LEVELS,
   getModelExtensionArgs,
+  getThinkingArgs,
   killProcessTree,
+  normalizeThinkingLevel,
+  reportChildUsage,
   spawnPiChild,
 } from './lib/spawn.js';
 
 export const PANEL_ID = 'model-compare';
 const RUN_TIMEOUT_MS = 180_000;
 const DEFAULT_PANEL_THROTTLE_MS = 200;
+const NONE_OPTION = '(none)';
 
 function getPiChamber() {
   const api = globalThis.pichamber;
   return api && typeof api === 'object' ? api : null;
+}
+
+function collectAvailableModelSpecs(ctx) {
+  const specs = [];
+  const add = (list) => {
+    for (const m of Array.isArray(list) ? list : []) {
+      if (m?.provider && m?.id) specs.push(`${m.provider}/${m.id}`);
+    }
+  };
+  try {
+    if (typeof ctx?.modelRegistry?.getAvailable === 'function') add(ctx.modelRegistry.getAvailable());
+    else if (typeof ctx?.modelRegistry?.getAll === 'function') add(ctx.modelRegistry.getAll());
+  } catch {}
+  if (specs.length === 0 && Array.isArray(ctx?.scopedModels)) {
+    for (const sm of ctx.scopedModels) {
+      const m = sm?.model || sm;
+      if (m?.provider && m?.id) specs.push(`${m.provider}/${m.id}`);
+    }
+  }
+  return [...new Set(specs)];
 }
 
 function findRegistryModel(ctx, spec) {
@@ -62,7 +88,6 @@ function findRegistryModel(ctx, spec) {
   } catch {}
 
   const hasSlash = target.includes('/');
-  // Prefer exact match first, then case-insensitive match.
   for (const m of candidates) {
     const full = m.provider ? `${m.provider}/${m.id}` : String(m.id);
     if (hasSlash ? full === target : String(m.id) === target) return m;
@@ -74,12 +99,13 @@ function findRegistryModel(ctx, spec) {
   return null;
 }
 
-function defaultRunSingleModel({ model, prompt, cwd, signal, onProgress, onChild = () => {} }) {
+function defaultRunSingleModel({ model, thinking = 'default', prompt, cwd, signal, onProgress, onChild = () => {} }) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const state = {
       id: model.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 64),
       model,
+      thinking: normalizeThinkingLevel(thinking),
       status: 'working',
       text: '',
       error: '',
@@ -112,6 +138,7 @@ function defaultRunSingleModel({ model, prompt, cwd, signal, onProgress, onChild
       '--no-session',
       '--no-extensions',
       ...getModelExtensionArgs(model),
+      ...getThinkingArgs(thinking),
       '--no-skills',
       '--no-mcp',
       '--no-prompt-templates',
@@ -201,11 +228,12 @@ export function createModelCompareExtension({
     let sessionGen = 0;
     let activeRuns = 0;
     let activeAbort = null;
+    let judgeAbort = null;
     let releaseLiveness = () => {};
     let panelMounted = false;
     let syncTimer = null;
     const liveChildren = new Set();
-    let lastRun = { prompt: '', parallel: false, running: false, results: [] };
+    let lastRun = { prompt: '', parallel: false, running: false, blind: false, revealed: true, winnerIndex: null, judge: null, results: [] };
 
     const clearSyncTimer = () => {
       if (syncTimer) {
@@ -257,6 +285,10 @@ export function createModelCompareExtension({
         try { activeAbort.abort(new Error(reason)); } catch {}
         activeAbort = null;
       }
+      if (judgeAbort) {
+        try { judgeAbort.abort(new Error(reason)); } catch {}
+        judgeAbort = null;
+      }
       const toKill = new Set([...childrenBeforeAbort, ...liveChildren]);
       liveChildren.clear();
       await Promise.all([...toKill].map((ch) => killChild(ch)));
@@ -297,7 +329,7 @@ export function createModelCompareExtension({
     });
 
     pi.registerCommand('compare', {
-      description: 'Compare 2-4 local models on one prompt (sequential & no-tools by default)',
+      description: 'Compare 2-4 local models on one prompt (sequential, no-tools, optional Blind A/B)',
       handler: async (args, ctx) => {
         activeCtx = ctx || activeCtx;
         if (activeRuns > 0) {
@@ -308,30 +340,71 @@ export function createModelCompareExtension({
         const mySessionGen = sessionGen;
         const pichamber = getPiChamber();
         let prompt = String(args || '').trim();
-        let models = [];
+        let entries = []; // [{ model, thinking }]
         let parallel = false;
+        let blind = false;
 
         if (pichamber?.form) {
           const defaultModel = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : '';
-          const values = await pichamber.form(ctx, 'Compare models', [
-            { id: 'prompt', label: 'Prompt', type: 'textarea', required: true, initial: prompt },
-            { id: 'models', label: 'Models (comma-separated, 2–4)', required: true, placeholder: 'provider/model-a, provider/model-b', initial: defaultModel },
-            { id: 'parallel', label: 'Run in parallel (only for separate GPUs/hosts)', type: 'checkbox', initial: 'false' },
-          ]);
-          if (!values) return;
-          prompt = String(values.prompt || '').trim();
-          models = parseModelList(values.models);
-          parallel = values.parallel === 'true';
+          const available = collectAvailableModelSpecs(ctx);
+
+          if (available.length > 0) {
+            const firstDefault = available.includes(defaultModel) ? defaultModel : available[0];
+            const secondDefault = available.find((m) => m !== firstDefault) || firstDefault;
+            const optionalOptions = [NONE_OPTION, ...available];
+            const values = await pichamber.form(ctx, 'Compare models', [
+              { id: 'prompt', label: 'Prompt', type: 'textarea', required: true, initial: prompt },
+              { id: 'model1', label: 'Model 1', type: 'select', options: available, required: true, initial: firstDefault },
+              { id: 'thinking1', label: 'Model 1 thinking (--thinking)', type: 'select', options: [...VALID_THINKING_LEVELS], initial: 'default' },
+              { id: 'model2', label: 'Model 2', type: 'select', options: available, required: true, initial: secondDefault },
+              { id: 'thinking2', label: 'Model 2 thinking (--thinking)', type: 'select', options: [...VALID_THINKING_LEVELS], initial: 'default' },
+              { id: 'model3', label: 'Model 3 (optional)', type: 'select', options: optionalOptions, initial: NONE_OPTION },
+              { id: 'model4', label: 'Model 4 (optional)', type: 'select', options: optionalOptions, initial: NONE_OPTION },
+              { id: 'models', label: 'Or custom comma-separated models override (optional)', placeholder: 'provider/model-a, provider/model-b', initial: '' },
+              { id: 'parallel', label: 'Run in parallel (only for separate GPUs/hosts)', type: 'checkbox', initial: 'false' },
+              { id: 'blind', label: 'Blind A/B mode (hide model names until reveal)', type: 'checkbox', initial: 'false' },
+            ]);
+            if (!values) return;
+            prompt = String(values.prompt || '').trim();
+            parallel = values.parallel === 'true';
+            blind = values.blind === 'true';
+            const customList = parseModelList(values.models);
+            if (customList.length > 0) {
+              entries = customList.map((m) => ({ model: m, thinking: 'default' }));
+            } else {
+              const slotEntries = [
+                { model: String(values.model1 || '').trim(), thinking: normalizeThinkingLevel(values.thinking1) },
+                { model: String(values.model2 || '').trim(), thinking: normalizeThinkingLevel(values.thinking2) },
+                { model: String(values.model3 || '').trim(), thinking: 'default' },
+                { model: String(values.model4 || '').trim(), thinking: 'default' },
+              ];
+              entries = slotEntries.filter((e) => e.model && e.model !== NONE_OPTION).slice(0, 4);
+            }
+          } else {
+            const values = await pichamber.form(ctx, 'Compare models', [
+              { id: 'prompt', label: 'Prompt', type: 'textarea', required: true, initial: prompt },
+              { id: 'models', label: 'Models (comma-separated, 2–4)', required: true, placeholder: 'provider/model-a, provider/model-b', initial: defaultModel },
+              { id: 'thinking', label: 'Thinking level (--thinking)', type: 'select', options: [...VALID_THINKING_LEVELS], initial: 'default' },
+              { id: 'parallel', label: 'Run in parallel (only for separate GPUs/hosts)', type: 'checkbox', initial: 'false' },
+              { id: 'blind', label: 'Blind A/B mode (hide model names until reveal)', type: 'checkbox', initial: 'false' },
+            ]);
+            if (!values) return;
+            prompt = String(values.prompt || '').trim();
+            const thinking = normalizeThinkingLevel(values.thinking);
+            entries = parseModelList(values.models).map((m) => ({ model: m, thinking }));
+            parallel = values.parallel === 'true';
+            blind = values.blind === 'true';
+          }
         } else {
           const rawModels = (await ctx?.ui?.input?.('Models (comma-separated, 2–4)', '')) || '';
-          models = parseModelList(rawModels);
+          entries = parseModelList(rawModels).map((m) => ({ model: m, thinking: 'default' }));
           if (!prompt) {
             prompt = ((await ctx?.ui?.input?.('Prompt', '')) || '').trim();
           }
         }
 
         if (mySessionGen !== sessionGen) return;
-        if (!prompt || models.length === 0) {
+        if (!prompt || entries.length === 0) {
           ctx?.ui?.notify?.('Provide a prompt and at least one model.', 'warning');
           return;
         }
@@ -341,15 +414,22 @@ export function createModelCompareExtension({
           prompt,
           parallel,
           running: true,
-          results: models.map((model) => ({
-            id: model.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 64),
-            model,
+          blind,
+          revealed: !blind,
+          winnerIndex: null,
+          judge: null,
+          results: entries.map((e, idx) => ({
+            id: `${e.model.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 56)}-${idx + 1}`,
+            model: e.model,
+            thinking: e.thinking,
             status: 'waiting',
             text: '',
             error: '',
             totalMs: 0,
             ttftMs: null,
+            inputTokens: 0,
             outputTokens: 0,
+            totalTokens: 0,
             tokPerSec: null,
           })),
         };
@@ -371,7 +451,8 @@ export function createModelCompareExtension({
             await syncPanelNow(ctx);
             let trackedChild = null;
             const result = await runModel({
-              model: models[idx],
+              model: entries[idx].model,
+              thinking: entries[idx].thinking,
               prompt,
               cwd,
               signal: controller.signal,
@@ -389,13 +470,21 @@ export function createModelCompareExtension({
             if (trackedChild) liveChildren.delete(trackedChild);
             if (lastRun !== run) return;
             run.results[idx] = result;
+            reportChildUsage(pi, ctx, {
+              kind: 'model-compare',
+              modelSpec: entries[idx].model,
+              inputTokens: result.inputTokens,
+              outputTokens: result.outputTokens,
+              totalTokens: result.totalTokens,
+              note: `slot=${idx + 1}`,
+            });
             await syncPanelNow(ctx);
           };
 
           if (parallel) {
-            await Promise.all(models.map((_, idx) => runIndex(idx)));
+            await Promise.all(entries.map((_, idx) => runIndex(idx)));
           } else {
-            for (let i = 0; i < models.length; i += 1) {
+            for (let i = 0; i < entries.length; i += 1) {
               if (controller.signal.aborted) {
                 run.results[i].status = 'failed';
                 run.results[i].error = run.results[i].error || 'Cancelled';
@@ -429,6 +518,108 @@ export function createModelCompareExtension({
         await cancelActiveRun('Cancelled');
         await syncPanelNow(activeCtx);
         ctx?.ui?.notify?.('Cancelled active model comparison.', 'info');
+      },
+    });
+
+    pi.registerCommand('compare-reveal', {
+      description: 'Reveal Blind A/B model names and optionally mark a winning candidate index',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        if (!lastRun.results.length) {
+          ctx?.ui?.notify?.('No comparison results to reveal.', 'info');
+          return;
+        }
+        const trimmed = String(args || '').trim();
+        if (trimmed !== '') {
+          const idx = Number(trimmed);
+          if (Number.isInteger(idx) && idx >= 0 && idx < lastRun.results.length) {
+            lastRun.winnerIndex = idx;
+          }
+        }
+        lastRun.revealed = true;
+        await syncPanelNow(activeCtx);
+        const winner = Number.isInteger(lastRun.winnerIndex) ? lastRun.results[lastRun.winnerIndex] : null;
+        if (winner) {
+          ctx?.ui?.notify?.(`Blind A/B revealed — Winner: ${winner.model}`, 'info');
+        }
+      },
+    });
+
+    pi.registerCommand('compare-load-composer', {
+      description: 'Load a compared response into the session composer input',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const idx = Number(String(args || '').trim());
+        const item = Number.isInteger(idx) ? lastRun.results[idx] : null;
+        if (!item?.text) {
+          ctx?.ui?.notify?.('No response text available to load.', 'warning');
+          return;
+        }
+        if (typeof activeCtx?.ui?.setEditorText === 'function') {
+          activeCtx.ui.setEditorText(item.text);
+          activeCtx.ui?.notify?.('Loaded response into composer.', 'info');
+        } else {
+          activeCtx.ui?.notify?.(item.text, 'info');
+        }
+      },
+    });
+
+    pi.registerCommand('compare-judge', {
+      description: 'Run a brief judge summary comparing completed /compare responses',
+      handler: async (_args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const done = lastRun.results.filter((r) => r.status === 'done');
+        if (done.length < 2) {
+          ctx?.ui?.notify?.('Need at least 2 completed model responses before running a judge summary.', 'warning');
+          return;
+        }
+        if (lastRun.judge?.status === 'working') return;
+
+        const runSnapshot = lastRun;
+        const judgeModel = (ctx?.model?.provider && ctx?.model?.id)
+          ? `${ctx.model.provider}/${ctx.model.id}`
+          : done[0].model;
+        runSnapshot.judge = { status: 'working', model: judgeModel, text: '', error: '' };
+        await syncPanelNow(activeCtx);
+
+        const controller = new AbortController();
+        judgeAbort = controller;
+        let judgeChild = null;
+        let res;
+        try {
+          res = await runModel({
+            model: judgeModel,
+            thinking: 'default',
+            prompt: buildCompareJudgePrompt(runSnapshot),
+            cwd: activeCtx.cwd || process.cwd(),
+            signal: controller.signal,
+            onChild: (ch) => {
+              if (judgeChild) liveChildren.delete(judgeChild);
+              judgeChild = ch;
+              if (ch) liveChildren.add(ch);
+            },
+          });
+        } finally {
+          if (judgeAbort === controller) judgeAbort = null;
+          if (judgeChild) liveChildren.delete(judgeChild);
+        }
+
+        reportChildUsage(pi, activeCtx, {
+          kind: 'model-compare-judge',
+          modelSpec: judgeModel,
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          totalTokens: res.totalTokens,
+        });
+
+        if (lastRun !== runSnapshot) return;
+        runSnapshot.judge = res.status === 'done'
+          ? { status: 'done', model: judgeModel, text: res.text || '(empty verdict)', error: '' }
+          : { status: 'failed', model: judgeModel, text: '', error: res.error || 'Judge failed' };
+        await syncPanelNow(activeCtx);
+        if (!getPiChamber()?.panel) {
+          activeCtx.ui?.notify?.(runSnapshot.judge.text || runSnapshot.judge.error, 'info');
+        }
       },
     });
 

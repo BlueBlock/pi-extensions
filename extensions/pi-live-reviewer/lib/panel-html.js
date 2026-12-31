@@ -2,6 +2,7 @@
  * Self-contained HTML page rendered inside PiChamber's sandboxed rail panel
  * (`id: 'live-reviewer'`). Zero network calls, zero third-party CDNs, uses
  * PiChamber CSS variables and `<pc-working>` / `<pc-status>` custom elements.
+ * Supports list-then-detail navigation via `pichamber.onItem(...)`.
  */
 
 export const PANEL_PAYLOAD_SOFT_CAP = 120 * 1024;
@@ -20,16 +21,38 @@ export function compactPanelData(state) {
     title: String(f.title || '').slice(0, 140),
     detail: String(f.detail || '').slice(0, 600),
     fix: String(f.fix || '').slice(0, 350),
+    hunk: String(f.hunk || '').slice(0, 900),
+    delta: f.delta === 'persisting' ? 'persisting' : 'new',
     sent: Boolean(f.sent),
     autoSent: Boolean(f.autoSent),
     dismissed: Boolean(f.dismissed),
   }));
+
+  const resolved = Array.isArray(state?.resolvedSinceLastReview)
+    ? state.resolvedSinceLastReview.slice(0, 12).map((r) => ({
+      severity: String(r.severity || 'suggestion'),
+      file: String(r.file || '').slice(0, 120),
+      line: typeof r.line === 'number' ? r.line : null,
+      title: String(r.title || '').slice(0, 120),
+    }))
+    : [];
+
+  const liveSteps = Array.isArray(state?.liveSteps)
+    ? state.liveSteps.slice(-12).map((s) => ({
+      text: String(s.text || '').slice(0, 100),
+      state: String(s.state || 'done'),
+      durationMs: typeof s.durationMs === 'number' ? s.durationMs : null,
+    }))
+    : [];
 
   const payload = {
     enabled: Boolean(state?.enabled),
     defaultEnabled: state?.defaultEnabled !== false,
     status: String(state?.status || 'idle'),
     reviewerModel: String(state?.reviewerModel || ''),
+    thinkingLevel: String(state?.thinkingLevel || 'default'),
+    scope: String(state?.scope || 'working'),
+    lastBaseRef: String(state?.lastBaseRef || ''),
     activeModel: String(state?.activeModel || ''),
     sameProviderWarning: Boolean(state?.sameProviderWarning),
     triggerMode: String(state?.triggerMode || 'turn_end'),
@@ -39,7 +62,7 @@ export function compactPanelData(state) {
     rulesSummary: String(state?.rulesSummary || ''),
     hasProjectRules: Boolean(state?.hasProjectRules),
     lastMatchedLanguages: Array.isArray(state?.lastMatchedLanguages)
-      ? state.lastMatchedLanguages.slice(0, 8).map((s) => String(s))
+      ? state.lastMatchedLanguages.slice(0, 10).map((s) => String(s))
       : [],
     autoPausedByCap: Boolean(state?.autoPausedByCap),
     autoConsecutiveCount: Number(state?.autoConsecutiveCount || 0),
@@ -56,6 +79,9 @@ export function compactPanelData(state) {
     diffTruncated: Boolean(state?.diffTruncated),
     supersededCount: Number(state?.supersededCount || 0),
     reviewCount: Number(state?.reviewCount || 0),
+    currentTool: String(state?.currentTool || '').slice(0, 120),
+    liveSteps,
+    resolvedSinceLastReview: resolved,
     findings: compactFindings,
   };
 
@@ -64,6 +90,7 @@ export function compactPanelData(state) {
       ...f,
       detail: f.detail.slice(0, 240),
       fix: f.fix.slice(0, 160),
+      hunk: f.hunk.slice(0, 400),
     }));
   }
   return payload;
@@ -113,6 +140,21 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
     color: var(--pc-bad);
   }
   button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .scope-bar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .scope-tab {
+    border: 1px solid var(--pc-border);
+    background: var(--pc-surface);
+    color: var(--pc-muted);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .scope-tab.active {
+    border-color: var(--pc-accent);
+    color: var(--pc-accent);
+    font-weight: 600;
+  }
   .box {
     border: 1px solid var(--pc-border);
     background: var(--pc-surface);
@@ -168,7 +210,8 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
   .finding.critical { border-left-color: var(--pc-bad); }
   .finding.warning { border-left-color: var(--pc-warn); }
   .finding.suggestion { border-left-color: var(--pc-accent); }
-  .finding-title { font-weight: 600; font-size: 12.5px; }
+  .finding-title { font-weight: 600; font-size: 12.5px; cursor: pointer; }
+  .finding-title:hover { color: var(--pc-accent); }
   .finding-loc { font-family: var(--pc-mono, ui-monospace, monospace); font-size: 11px; color: var(--pc-muted); }
   .finding-detail { white-space: pre-wrap; word-break: break-word; }
   .finding-fix {
@@ -187,12 +230,51 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
     color: var(--pc-muted);
   }
   .pill.sent { border-color: var(--pc-good); color: var(--pc-good); }
+  .pill.new { border-color: var(--pc-accent); color: var(--pc-accent); }
+  .pill.open { border-color: var(--pc-warn); color: var(--pc-warn); }
+  .steps {
+    border: 1px solid var(--pc-border);
+    background: var(--pc-bg);
+    border-radius: 6px;
+    padding: 5px 7px;
+    max-height: 110px;
+    overflow: auto;
+    font-family: var(--pc-mono, ui-monospace, monospace);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 6px;
+  }
+  .step-line { display: flex; justify-content: space-between; gap: 8px; }
+  .step-ok { color: var(--pc-good); }
+  .step-fail { color: var(--pc-bad); }
+  .step-work { color: var(--pc-accent); }
+  .hunk-box {
+    border: 1px solid var(--pc-border);
+    background: var(--pc-bg);
+    border-radius: 6px;
+    padding: 5px 0;
+    overflow: auto;
+    max-height: 220px;
+    font-family: var(--pc-mono, ui-monospace, monospace);
+    font-size: 11px;
+    line-height: 1.38;
+  }
+  .hl { padding: 0 8px; white-space: pre; }
+  .hl.add { color: var(--pc-good); background: color-mix(in oklab, var(--pc-good) 9%, transparent); }
+  .hl.del { color: var(--pc-bad); background: color-mix(in oklab, var(--pc-bad) 9%, transparent); }
+  .hl.hdr { color: var(--pc-accent); }
+  details { border: 1px solid var(--pc-border); border-radius: 8px; padding: 6px 9px; background: var(--pc-surface); }
+  summary { cursor: pointer; font-size: 11.5px; color: var(--pc-good); font-weight: 600; user-select: none; }
 </style>
 </head>
 <body>
   <div id="root" class="stack"></div>
   <script>
     const root = document.getElementById('root');
+    let currentData = null;
+    let selectedItemId = typeof pichamber.item === 'string' ? pichamber.item : null;
 
     function el(tag, className, text) {
       const node = document.createElement(tag);
@@ -203,6 +285,16 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
 
     function runCmd(cmd, args) {
       pichamber.run(cmd, args).catch(() => {});
+    }
+
+    function openDetail(itemId) {
+      selectedItemId = itemId || null;
+      if (typeof pichamber.open === 'function') {
+        try {
+          pichamber.open('live-reviewer', itemId || undefined);
+        } catch {}
+      }
+      render(currentData);
     }
 
     function formatMetrics(data) {
@@ -220,11 +312,82 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
       return parts.join(' · ');
     }
 
+    function renderHunk(hunkText) {
+      const wrap = el('div', 'hunk-box');
+      for (const line of String(hunkText || '').split(/\\r?\\n/)) {
+        let cls = 'hl';
+        if (line.startsWith('@@')) cls = 'hl hdr';
+        else if (line.startsWith('+')) cls = 'hl add';
+        else if (line.startsWith('-')) cls = 'hl del';
+        wrap.append(el('div', cls, line || ' '));
+      }
+      return wrap;
+    }
+
+    function renderDetail(data, finding) {
+      const nav = el('div', 'toolbar');
+      const backBtn = el('button', 'btn', '← All findings');
+      backBtn.onclick = () => openDetail(null);
+      const pills = el('div', 'btn-row');
+      pills.append(el('span', 'pill ' + (finding.delta === 'persisting' ? 'open' : 'new'), finding.delta === 'persisting' ? 'Still open' : 'New'));
+      if (finding.sent) {
+        pills.append(el('span', 'pill sent', finding.autoSent ? 'Auto-sent' : 'Sent'));
+      }
+      nav.append(backBtn, pills);
+      root.append(nav);
+
+      const card = el('div', 'finding ' + finding.severity);
+      card.append(el('div', 'meta sev-' + finding.severity, String(finding.severity || 'suggestion').toUpperCase()));
+      card.append(el('div', 'finding-title', finding.title));
+      if (finding.file) {
+        card.append(el('div', 'finding-loc', finding.file + (finding.line ? ':' + finding.line : '')));
+      }
+      if (finding.detail) {
+        card.append(el('div', 'finding-detail', finding.detail));
+      }
+      if (finding.fix) {
+        card.append(el('div', 'finding-fix', 'Suggested fix: ' + finding.fix));
+      }
+      if (finding.hunk) {
+        card.append(el('div', 'meta', 'Reviewed diff hunk'));
+        card.append(renderHunk(finding.hunk));
+      }
+
+      const acts = el('div', 'btn-row');
+      const sendBtn = el('button', 'btn primary', finding.sent ? 'Send again' : 'Send to coder');
+      sendBtn.onclick = () => runCmd('live-review-send', finding.id);
+      const draftBtn = el('button', 'btn', 'Draft in composer');
+      draftBtn.onclick = () => runCmd('live-review-draft', finding.id);
+      const supBtn = el('button', 'btn', 'Suppress in repo rules');
+      supBtn.onclick = () => runCmd('live-review-suppress', finding.id);
+      const disBtn = el('button', 'btn danger', 'Dismiss');
+      disBtn.onclick = () => {
+        runCmd('live-review-dismiss', finding.id);
+        openDetail(null);
+      };
+      acts.append(sendBtn, draftBtn, supBtn, disBtn);
+      card.append(acts);
+      root.append(card);
+    }
+
     function render(data) {
+      currentData = data;
       root.replaceChildren();
       if (!data) return;
 
       const activeFindings = (data.findings || []).filter((f) => !f.dismissed);
+
+      // Focused detail view when an item is opened from chat card or list row.
+      if (selectedItemId) {
+        const match = activeFindings.find((f) => f.id === selectedItemId)
+          || (data.findings || []).find((f) => f.id === selectedItemId);
+        if (match) {
+          renderDetail(data, match);
+          return;
+        }
+        selectedItemId = null;
+      }
+
       const criticals = activeFindings.filter((f) => f.severity === 'critical');
       const warnings = activeFindings.filter((f) => f.severity === 'warning');
       const suggestions = activeFindings.filter((f) => f.severity === 'suggestion');
@@ -252,7 +415,10 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
       const nowBtn = el('button', 'btn', 'Review now');
       nowBtn.disabled = !data.reviewerModel;
       nowBtn.onclick = () => runCmd('live-review-now');
-      right.append(toggleBtn, nowBtn, rulesBtn, cfgBtn);
+      const branchBtn = el('button', 'btn', 'Pre-PR branch');
+      branchBtn.disabled = !data.reviewerModel;
+      branchBtn.onclick = () => runCmd('live-review-branch');
+      right.append(toggleBtn, nowBtn, branchBtn, rulesBtn, cfgBtn);
       if (data.status === 'reviewing') {
         const cancelBtn = el('button', 'btn danger', 'Cancel');
         cancelBtn.onclick = () => runCmd('live-review-cancel');
@@ -261,11 +427,27 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
       bar.append(left, right);
       root.append(bar);
 
+      // Scope switcher bar
+      const scopeBar = el('div', 'scope-bar');
+      scopeBar.append(el('span', 'meta', 'Scope:'));
+      const scopes = [
+        { id: 'working', label: 'Working tree' },
+        { id: 'staged', label: 'Staged' },
+        { id: 'branch', label: data.lastBaseRef ? ('Branch vs ' + data.lastBaseRef) : 'Branch vs base' },
+      ];
+      for (const sc of scopes) {
+        const btn = el('button', 'scope-tab' + ((data.scope || 'working') === sc.id ? ' active' : ''), sc.label);
+        btn.onclick = () => runCmd('live-review-scope', sc.id);
+        scopeBar.append(btn);
+      }
+      root.append(scopeBar);
+
       // Config summary card
       const cfgBox = el('div', 'box');
       const kv = el('div', 'kv');
+      const thinkingLabel = data.thinkingLevel && data.thinkingLevel !== 'default' ? (' · thinking:' + data.thinkingLevel) : '';
       const rows = [
-        ['Reviewer', data.reviewerModel || '(not configured — click Configure)'],
+        ['Reviewer', (data.reviewerModel || '(not configured — click Configure)') + thinkingLabel],
         ['Trigger', data.triggerMode === 'edit_debounced' ? ('Debounced edit/write (' + data.debounceSec + 's)') : 'Turn end (default)'],
         ['Mode', (data.toolMode === 'read_only_tools' ? 'Read-only tools' : 'Diff only (no tools)') + ' · ' + (data.autoSend === 'critical_only' ? 'Auto-send Critical ON' : 'Human-in-the-loop')],
         ...(data.rulesSummary
@@ -295,12 +477,28 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
         root.append(el('div', 'banner err', 'Last review error: ' + data.lastError));
       }
 
-      // Live working indicator
+      // Live working indicator + read_only_tools telemetry
       if (data.status === 'reviewing') {
         const workBox = el('div', 'box');
         const working = document.createElement('pc-working');
-        working.setAttribute('label', 'Reviewing latest diff on ' + (data.reviewerModel || 'reviewer') + '…');
+        working.setAttribute('label', data.currentTool
+          ? ('Inspecting: ' + data.currentTool)
+          : ('Reviewing latest diff on ' + (data.reviewerModel || 'reviewer') + '…'));
         workBox.append(working);
+        if (Array.isArray(data.liveSteps) && data.liveSteps.length > 0) {
+          const stepBox = el('div', 'steps');
+          for (const s of data.liveSteps) {
+            const row = el('div', 'step-line');
+            const mark = s.state === 'done' ? '✓ ' : (s.state === 'failed' ? '✗ ' : '⋯ ');
+            const cls = s.state === 'done' ? 'step-ok' : (s.state === 'failed' ? 'step-fail' : 'step-work');
+            row.append(
+              el('span', cls, mark + s.text),
+              el('span', 'meta', typeof s.durationMs === 'number' ? (s.durationMs + 'ms') : ''),
+            );
+            stepBox.append(row);
+          }
+          workBox.append(stepBox);
+        }
         root.append(workBox);
       }
 
@@ -326,6 +524,20 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
         root.append(sumBox);
       }
 
+      // Resolved since last review collapsible note
+      if (Array.isArray(data.resolvedSinceLastReview) && data.resolvedSinceLastReview.length > 0) {
+        const det = document.createElement('details');
+        det.append(el('summary', '', 'Resolved since last review (' + data.resolvedSinceLastReview.length + ' ✓)'));
+        const list = el('div', 'stack');
+        list.style.marginTop = '6px';
+        for (const r of data.resolvedSinceLastReview) {
+          const loc = r.file ? (r.file + (r.line ? ':' + r.line : '') + ' — ') : '';
+          list.append(el('div', 'meta', '✓ [' + String(r.severity || '').toUpperCase() + '] ' + loc + r.title));
+        }
+        det.append(list);
+        root.append(det);
+      }
+
       // Grouped findings
       const groups = [
         { key: 'critical', label: 'Critical', items: criticals },
@@ -345,10 +557,16 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
         for (const f of g.items) {
           const card = el('div', 'finding ' + g.key);
           const top = el('div', 'toolbar');
-          top.append(el('div', 'finding-title', f.title));
-          if (f.sent) {
-            top.append(el('span', 'pill sent', f.autoSent ? 'Auto-sent' : 'Sent'));
+          const titleEl = el('div', 'finding-title', f.title);
+          titleEl.onclick = () => openDetail(f.id);
+          const badges = el('div', 'btn-row');
+          if (data.reviewCount > 1) {
+            badges.append(el('span', 'pill ' + (f.delta === 'persisting' ? 'open' : 'new'), f.delta === 'persisting' ? 'Still open' : 'New'));
           }
+          if (f.sent) {
+            badges.append(el('span', 'pill sent', f.autoSent ? 'Auto-sent' : 'Sent'));
+          }
+          top.append(titleEl, badges);
           card.append(top);
           if (f.file) {
             card.append(el('div', 'finding-loc', f.file + (f.line ? ':' + f.line : '')));
@@ -362,9 +580,13 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
           const acts = el('div', 'btn-row');
           const sendBtn = el('button', 'btn primary', f.sent ? 'Send again' : 'Send to coder');
           sendBtn.onclick = () => runCmd('live-review-send', f.id);
+          const draftBtn = el('button', 'btn', 'Draft');
+          draftBtn.onclick = () => runCmd('live-review-draft', f.id);
+          const detailBtn = el('button', 'btn', 'Diff & details');
+          detailBtn.onclick = () => openDetail(f.id);
           const disBtn = el('button', 'btn', 'Dismiss');
           disBtn.onclick = () => runCmd('live-review-dismiss', f.id);
-          acts.append(sendBtn, disBtn);
+          acts.append(sendBtn, draftBtn, detailBtn, disBtn);
           card.append(acts);
           wrap.append(card);
         }
@@ -382,6 +604,12 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
     }
 
     pichamber.onData(render);
+    if (typeof pichamber.onItem === 'function') {
+      pichamber.onItem((itemId) => {
+        selectedItemId = itemId || null;
+        render(currentData);
+      });
+    }
   </script>
 </body>
 </html>`;

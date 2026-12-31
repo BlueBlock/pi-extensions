@@ -11,12 +11,12 @@ All 6 extensions together register **4 PiChamber rail panels**, fitting PiChambe
 
 | Extension | Commands | Rail Panel | Summary |
 | :--- | :--- | :---: | :--- |
-| **[`pi-live-reviewer`](extensions/pi-live-reviewer)** | `/live-review`, `/live-review-rules` | Yes | Async over-the-shoulder shadow code reviewer on a second model/GPU with autonomous Critical self-improvement, loop guardrails, and toggleable language checklists |
-| **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | `/bakeoff` | Yes | Two-model full-tool coding bakeoff in isolated temporary detached git worktrees with live tool telemetry, verification command execution, side-by-side diffs, and 1-click branch/patch winner apply |
-| **[`pi-model-compare`](extensions/pi-model-compare)** | `/compare`, `/compare-cancel` | Yes | Side-by-side prompt A/B panel for 2–4 models; sequential and `--no-tools` by default to prevent single-GPU VRAM thrashing |
-| **[`pi-context-budget`](extensions/pi-context-budget)** | `/context`, `/context-compact` | Yes | Estimated context-window breakdown (`char/4`), threshold warning, composer pill, and async custom-instruction `/compact` helper |
-| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | `/empty-guard` *(automatic)* | No | Zero-token reliability guard that strips empty 0-token/unknown-finish assistant turns (protecting local KV cache) and aborts spin loops after 2 consecutive empties |
-| **[`pi-decision-capture`](extensions/pi-decision-capture)** | `/capture` | No | Structured ADR, Deferred/Won't-Do, and `AGENTS.md` rule capture form, chat card, and `.pi/decisions` saver |
+| **[`pi-live-reviewer`](extensions/pi-live-reviewer)** | `/live-review`, `/live-review-branch`, `/live-review-rules` | Yes | Async shadow + Pre-PR branch code reviewer on a second model/GPU with scope switcher, diff-hunk detail cards, autonomous Critical self-improvement, and 10 toggleable language/infra checklists |
+| **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | `/bakeoff`, `/bakeoff-judge`, `/bakeoff-capture-adr` | Yes | Two-model (or same-model `--thinking`) coding bakeoff in isolated git worktrees with dep-link bootstrap, dirty snapshot base, per-file diff tabs, Judge A vs B, ADR handoff, and orphan cleanup |
+| **[`pi-model-compare`](extensions/pi-model-compare)** | `/compare`, `/compare-reveal`, `/compare-judge`, `/compare-cancel` | Yes | Side-by-side prompt A/B panel for 2–4 models with dropdowns, `--thinking`, Blind A/B mode, Copy/Load-into-composer, Judge summary, and direct `/model` switching |
+| **[`pi-context-budget`](extensions/pi-context-budget)** | `/context`, `/context-compact` | Yes | Context-window breakdown (`char/4`), KV cache hit efficiency, Top 5 Context Hogs, threshold warning, composer pill, and quick-preset async `/compact` helper |
+| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | `/empty-guard` *(automatic)* | No | Zero-token reliability guard that strips empty/stray-token assistant turns (protecting local KV cache) and aborts spin loops after 2 consecutive empties without misattributing HTTP errors |
+| **[`pi-decision-capture`](extensions/pi-decision-capture)** | `/capture`, `/capture list` | No | Auto-numbered ADR (`0001-*.md`), Deferred/Won't-Do, and `AGENTS.md` rule capture form with reload persistence, 1-click `AGENTS.md` append, and `.pi/decisions` browser |
 
 ---
 
@@ -31,7 +31,7 @@ pi install git:github.com/BlueBlock/pi-extensions
 To pin a specific release tag or commit:
 
 ```bash
-pi install git:github.com/BlueBlock/pi-extensions@v1.0.4
+pi install git:github.com/BlueBlock/pi-extensions@v1.1.0
 ```
 
 ### Option 2: Install only specific extensions (selective `settings.json` filter)
@@ -65,25 +65,26 @@ Watches your working git diff in the background on a **second model or GPU** whi
 
 - **Best with 2 providers/GPUs:** On a fresh session, if Pi has a second provider configured (two local GPUs, local + API, or two endpoints), `pi-live-reviewer` automatically picks a separate-provider reviewer model and enables itself (`Live Review: On`) without any blocking setup dialog. Single-provider setups stay safely paused until configured so you never get surprise VRAM contention.
 - **Autonomous Critical self-improvement by default:** When a Critical defect (security bug, crash, race condition, broken contract) is caught, it automatically feeds the finding back to the coder with multi-layer loop protection (diff-hash dedupe, line-independent finding-fingerprint dedupe, 30-second cooldown, and a consecutive-steer circuit breaker that resets on human input). Human-in-the-loop (`autoSend: off`) is selectable in **Configure…**, and **Pause Live Review** is always one click away in the composer menu.
-- **Toggleable language best-practice checklists (`/live-review-rules`):** Built-in high-signal bug & security rules for **C# / .NET**, **Rust**, **TypeScript / JS**, **PowerShell**, **Python**, and **Go** — all enabled by default, toggleable via checkboxes in **Review rules…**, and injected **only** when matching file extensions appear in the diff (zero extra tokens otherwise).
-- **Per-repo custom rules:** Drop an optional `.pi/live-reviewer-rules.md` (up to 4 KB) into any repository to enforce project-specific review invariants automatically.
-- **PiChamber UX:** Composer dropdown menu pill (never accidentally toggles off when checking findings), live right-rail panel with TTFT / tok/s metrics and per-card **Send to coder** / **Dismiss** buttons, and a Critical-only inline chat card with a 1-click **Open Live Reviewer** button.
+- **Toggleable language & infra checklists (`/live-review-rules`):** Built-in high-signal bug & security rules for **C# / .NET**, **Rust**, **TypeScript / JS**, **PowerShell**, **Python**, **Go**, **Docker / CI / IaC**, **SQL / Migrations**, **C / C++**, and **Bash / Shell** — all enabled by default, toggleable via checkboxes in **Review rules…**, and injected **only** when matching files appear in the diff (zero extra tokens otherwise).
+- **Working tree, Staged, and Pre-PR Branch scopes:** Switch scopes directly in the panel or run **Review branch (Pre-PR)** (`/live-review-branch`) for an adversarial merge-base diff review before opening a PR.
+- **Per-repo custom rules & sensitive-file protection:** Drop an optional `.pi/live-reviewer-rules.md` (up to 4 KB) into any repo (or click **Suppress in repo rules** on a finding). Sensitive files (`.env*`, `*.pem`, `*.key`, SSH private keys, `credentials.json`, `.npmrc`, `secrets.*`) are skipped by default before diffs ever leave the workspace.
+- **PiChamber UX:** Composer dropdown menu pill, clickable Critical chat cards opening directly to a finding's diff-hunk detail view (`New` / `Still open` / `Resolved ✓`, **Draft in composer**, **Send to coder**, **Suppress**), live `read_only_tools` inspection telemetry, and native `pi-live-reviewer` message rendering.
 
 ### `pi-worktree-bakeoff` — Isolated Two-Model Coding Bakeoff
 
 Run two full-tool coding models head-to-head on the same task without risking your working tree:
 
-- Creates isolated temporary detached git worktrees under `os.tmpdir()/pi-bakeoff` (your primary checkout stays untouched).
-- Auto-selects **Parallel** when the two models use separate providers and **Sequential** when they share a provider.
-- Streams live tool activity (`read`, `edit`, `bash`, etc.), runs an optional verification command (such as `npm test` or `cargo test`) inside each contender's worktree, and renders capped side-by-side diffs with metrics.
-- Apply the winner as a new git branch (`bakeoff/<slug>-<slot>`) or working-tree patch, with guaranteed worktree and Windows/POSIX process-tree cleanup on Apply, Discard, Cancel, Timeout, and `session_shutdown`.
+- Creates isolated temporary detached git worktrees under `os.tmpdir()/pi-bakeoff` (optionally bootstrapping `node_modules`/`.venv` via safe junctions/symlinks or branching from an anonymous `git stash create` snapshot when the primary tree has uncommitted edits).
+- Auto-selects **Parallel** when the two models use separate providers and **Sequential** when they share a provider, and supports same-model `--thinking` bakeoffs (`low` vs `high`).
+- Streams live tool activity (`read`, `edit`, `bash`, etc.), runs an optional verification command (also pre-fillable from `.pi/bakeoff.json`), and renders per-file diff tabs, full-width inspection detail views, persisted chat summary cards, 1-click **Judge A vs B** verdicts, and **Capture Winner as ADR** handoffs to `pi-decision-capture`.
+- Apply the winner as a new git branch (`bakeoff/<slug>-<slot>`) or working-tree patch, with guaranteed junction unlinking, dead-PID orphan sweeps (`/bakeoff cleanup`), and Windows/POSIX process-tree cleanup on Apply, Discard, Cancel, Timeout, and `session_shutdown`.
 
 ### `pi-model-compare`, `pi-context-budget`, `empty-assistant-guard`, `pi-decision-capture`
 
-- **`pi-model-compare` (`/compare`):** Fast side-by-side prompt A/B panel for 2–4 models (`--no-tools` and sequential by default; optional parallel opt-in for separate hosts/GPUs), using clean Windows/Electron-safe child spawning.
-- **`pi-context-budget` (`/context`, `/context-compact`):** Estimates context usage (`char/4`), flags threshold warnings, shows live breakdown in the rail panel + composer pill, and runs async custom-instruction `/compact`.
-- **`empty-assistant-guard`:** Zero-token guard for local LLM engines that strips empty 0-token/unknown-finish assistant turns before they poison KV cache and stops infinite empty loops after 2 consecutive empty turns.
-- **`pi-decision-capture` (`/capture`):** Captures structured ADRs, Deferred/Won't-Do decisions (why, chosen alternative, revisit trigger), and `AGENTS.md` rules with a chat card and optional save to `.pi/decisions/`.
+- **`pi-model-compare` (`/compare`):** Side-by-side prompt A/B panel for 2–4 models (`--no-tools` and sequential by default) with model dropdowns, per-slot `--thinking`, **Blind A/B mode** (**Reveal & Pick Winner**), **Copy**, **Load into composer**, **Judge summary**, direct `pi.setModel()` switching, and clean cancellation (`/compare-cancel`).
+- **`pi-context-budget` (`/context`, `/context-compact`):** Accurate active tool & MCP schema accounting, **KV cache hit efficiency**, **Top 5 Context Hogs** table, threshold warnings, composer pill, and quick-preset async `/compact` helper.
+- **`empty-assistant-guard` (`/empty-guard`):** Zero-token guard for local LLM engines that strips empty/stray-token assistant turns without misattributing HTTP error turns, and stops infinite empty loops after 2 consecutive empties.
+- **`pi-decision-capture` (`/capture`, `/capture list`):** Captures auto-numbered ADRs (`0001-<slug>.md`), Deferred/Won't-Do decisions, and `AGENTS.md` rules with session-reload persistence, 1-click **Append to `AGENTS.md`**, and a `.pi/decisions/` browser.
 
 ---
 
