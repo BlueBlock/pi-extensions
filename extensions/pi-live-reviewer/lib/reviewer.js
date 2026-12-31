@@ -151,9 +151,13 @@ export function applyPiJsonEvent(state, rawLine, elapsedMs = 0) {
     }
     if (event.message.usage && typeof event.message.usage === 'object') {
       const u = event.message.usage;
-      state.inputTokens = Number(u.input || 0) || state.inputTokens;
-      state.outputTokens = Number(u.output || 0) || state.outputTokens;
-      state.totalTokens = Number(u.totalTokens || 0) || (state.inputTokens + state.outputTokens);
+      // Accumulate across turns so read_only_tools multi-turn reviews report full usage.
+      const inTok = Number(u.input || 0);
+      const outTok = Number(u.output || 0);
+      const turnTotal = Number(u.totalTokens || 0) || (inTok + outTok);
+      if (Number.isFinite(inTok) && inTok > 0) state.inputTokens += inTok;
+      if (Number.isFinite(outTok) && outTok > 0) state.outputTokens += outTok;
+      if (Number.isFinite(turnTotal) && turnTotal > 0) state.totalTokens += turnTotal;
     }
     if (event.message.errorMessage) {
       state.error = String(event.message.errorMessage).slice(0, ERROR_CAP);

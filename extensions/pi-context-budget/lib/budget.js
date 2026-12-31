@@ -54,9 +54,46 @@ function extractEntryText(msg) {
   return '';
 }
 
-function isMcpToolName(name) {
+export function isMcpToolName(name) {
   const normalized = String(name || '').toLowerCase();
-  return normalized.startsWith('mcp__') || normalized.startsWith('mcp_') || normalized.includes(':mcp');
+  return normalized.startsWith('mcp__')
+    || normalized.startsWith('mcp_')
+    || normalized.startsWith('mcp:')
+    || normalized.startsWith('mcp/')
+    || normalized.includes(':mcp');
+}
+
+export function isMcpTool(tool) {
+  if (!tool) return false;
+  if (typeof tool === 'string') return isMcpToolName(tool);
+  if (typeof tool !== 'object') return false;
+  const ns = tool.namespace;
+  if (typeof ns === 'string') {
+    const nsNorm = ns.trim().toLowerCase();
+    if (nsNorm === 'mcp' || isMcpToolName(nsNorm)) return true;
+  } else if (ns && typeof ns === 'object') {
+    const nsName = String(ns.name || '').trim().toLowerCase();
+    const nsKind = String(ns.type || ns.kind || ns.source || '').trim().toLowerCase();
+    if (nsKind === 'mcp' || nsName === 'mcp' || isMcpToolName(nsName)) return true;
+  }
+  return isMcpToolName(tool.name);
+}
+
+function estimateToolSchemaTokens(tool) {
+  if (!tool) return 0;
+  if (typeof tool === 'string') return estimateTokens(tool);
+  if (typeof tool !== 'object') return 0;
+  const schemaPayload = {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+    outputSchema: tool.outputSchema,
+    promptGuidelines: tool.promptGuidelines,
+  };
+  const filtered = Object.fromEntries(
+    Object.entries(schemaPayload).filter(([, v]) => v !== undefined),
+  );
+  return estimateTokens(Object.keys(filtered).length > 0 ? filtered : tool);
 }
 
 function isFileReadToolName(name) {
@@ -76,8 +113,8 @@ export function computeContextBudget({
   let toolSchemaTokens = 0;
   let mcpSchemaTokens = 0;
   for (const tool of Array.isArray(tools) ? tools : []) {
-    const cost = estimateTokens(tool);
-    if (isMcpToolName(tool?.name)) mcpSchemaTokens += cost;
+    const cost = estimateToolSchemaTokens(tool);
+    if (isMcpTool(tool)) mcpSchemaTokens += cost;
     else toolSchemaTokens += cost;
   }
 

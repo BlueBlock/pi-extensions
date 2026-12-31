@@ -25,7 +25,7 @@ import {
   slugifyTask,
 } from './lib/bakeoff.js';
 import { BAKEOFF_PANEL_HTML, compactBakeoffPanelData } from './lib/panel-html.js';
-import { killProcessTree, runShellVerify, spawnPiChild } from './lib/spawn.js';
+import { CHILD_RECURSION_ENV_KEY, getModelExtensionArgs, killProcessTree, runShellVerify, spawnPiChild } from './lib/spawn.js';
 import {
   applyWinnerAsBranch,
   applyWinnerAsPatch,
@@ -93,6 +93,7 @@ function defaultRunContenderAgent({
       '-p',
       '--no-session',
       '--no-extensions',
+      ...getModelExtensionArgs(model),
       '--model', model,
     ];
 
@@ -204,6 +205,7 @@ export function createWorktreeBakeoffExtension({
   panelThrottleMs = 200,
 } = {}) {
   return function worktreeBakeoffExtension(pi) {
+    if (process.env[CHILD_RECURSION_ENV_KEY] === '1') return;
     let activeCtx = null;
     let sessionGen = 0;
     let releaseLiveness = () => {};

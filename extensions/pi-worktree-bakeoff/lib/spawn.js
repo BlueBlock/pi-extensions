@@ -8,8 +8,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 
+// --- BEGIN SHARED SPAWN CORE ---
 const MANAGED_PKG_SEGMENTS = ['@earendil-works', 'pi-coding-agent'];
 const SAFE_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
+export const CHILD_RECURSION_ENV_KEY = 'PI_EXTENSION_CHILD';
+
+export function getModelExtensionArgs(modelSpec) {
+  const spec = String(modelSpec || '').trim().toLowerCase();
+  if (spec.startsWith('llama.cpp/')) {
+    return ['-e', 'builtin:llama.cpp'];
+  }
+  return [];
+}
 
 function pickNodeRuntime(execPath, versions) {
   const execStr = String(execPath || '').trim();
@@ -38,6 +48,10 @@ function mergeEnv(baseEnv, overrides) {
   return merged;
 }
 
+/**
+ * Resolve `{ command, argsPrefix, envOverrides, usesCmd }` for launching a child `pi` CLI.
+ * Accepts injectable filesystem/env hooks for deterministic unit testing.
+ */
 export function resolvePiSpawnSpec({
   platform = process.platform,
   env = process.env,
@@ -55,6 +69,7 @@ export function resolvePiSpawnSpec({
   const runtime = pickNodeRuntime(execPath, versions);
   const agentDir = String(env?.PI_CODING_AGENT_DIR || '').trim() || path.join(homeDir, '.pi', 'agent');
 
+  // 1. Prefer the managed Pi JS CLI directly (avoids pi.cmd + extra launcher hop).
   try {
     const installRoot = path.join(agentDir, 'install');
     const currentFile = path.join(installRoot, 'current-version');
@@ -77,9 +92,10 @@ export function resolvePiSpawnSpec({
       }
     }
   } catch {
-    // Fall through.
+    // Fall through to launcher / PATH resolution.
   }
 
+  // 2. Next prefer managed `pi-launcher.js` via Node/Electron-as-Node (still avoids cmd.exe).
   try {
     const launcherPath = path.join(agentDir, 'bin', 'pi-launcher.js');
     if (existsSync(launcherPath)) {
@@ -89,6 +105,7 @@ export function resolvePiSpawnSpec({
     // Fall through.
   }
 
+  // 3. Windows fallback: invoke `pi` via `cmd.exe /d /s /c` (safe because prompts go via stdin).
   if (platform === 'win32') {
     const comspec = String(env?.ComSpec || env?.COMSPEC || 'cmd.exe');
     return { command: comspec, argsPrefix: ['/d', '/s', '/c', 'pi'], envOverrides: {}, usesCmd: true };
@@ -98,12 +115,13 @@ export function resolvePiSpawnSpec({
 }
 
 /**
- * Terminate a child process and every grandchild it spawned (critical on
- * Windows so temp git worktree directories have zero lingering open handles).
+ * Terminate a child process and any grandchildren it spawned.
+ * On Windows, `taskkill /PID <pid> /T /F` guarantees grandchild processes
+ * (e.g. launcher hops or sub-shells) release handles immediately.
  */
 export function killProcessTree(child, { platform = process.platform } = {}) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       resolve();
       return;
     }
@@ -131,12 +149,12 @@ export function killProcessTree(child, { platform = process.platform } = {}) {
         child.kill('SIGTERM');
       }
     } catch {
-      // Ignore.
+      // Ignore already-exited errors.
     }
 
     const forceTimer = setTimeout(() => {
       try {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           if (platform !== 'win32' && Number.isInteger(pid) && pid > 0) {
             try {
               process.kill(-pid, 'SIGKILL');
@@ -172,15 +190,20 @@ export function spawnPiChild({
 } = {}) {
   const resolved = spec || resolvePiSpawnSpec({ platform, env, execPath, versions });
   const fullArgs = [...resolved.argsPrefix, ...(args || [])];
+  const childEnv = mergeEnv(env, {
+    ...(resolved.envOverrides || {}),
+    [CHILD_RECURSION_ENV_KEY]: '1',
+  });
   const child = spawn(resolved.command, fullArgs, {
     cwd,
-    env: mergeEnv(env, resolved.envOverrides),
+    env: childEnv,
     windowsHide: true,
     detached: platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   return { child, spec: resolved };
 }
+// --- END SHARED SPAWN CORE ---
 
 /**
  * Run a user-supplied verification/test shell command inside an isolated

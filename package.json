@@ -1,6 +1,6 @@
 {
   "name": "pi-extensions",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Zero-dependency extensions for Pi coding agent and PiChamber: autonomous dual-GPU/provider live code reviewer, isolated git worktree bakeoff, side-by-side model compare, context budget, empty-turn guard, and structured decision capture.",
   "license": "MIT",
   "type": "module",

@@ -15,7 +15,7 @@ import {
   slugifyTask,
 } from './lib/bakeoff.js';
 import { BAKEOFF_PANEL_HTML, compactBakeoffPanelData } from './lib/panel-html.js';
-import { resolvePiSpawnSpec, runShellVerify, spawnPiChild } from './lib/spawn.js';
+import { getModelExtensionArgs, resolvePiSpawnSpec, runShellVerify, spawnPiChild } from './lib/spawn.js';
 import {
   applyWinnerAsBranch,
   applyWinnerAsPatch,
@@ -269,6 +269,10 @@ test('runShellVerify executes verify command and captures exit code + output', a
 });
 
 test('resolvePiSpawnSpec reuses Electron executable with ELECTRON_RUN_AS_NODE=1 on clean Windows hosts', async () => {
+  assert.deepEqual(getModelExtensionArgs('llama.cpp/qwen3'), ['-e', 'builtin:llama.cpp']);
+  assert.deepEqual(getModelExtensionArgs('LLAMA.CPP/model'), ['-e', 'builtin:llama.cpp']);
+  assert.deepEqual(getModelExtensionArgs('gpu-a/model'), []);
+
   const winAgent = 'C:\\Users\\tester\\.pi\\agent';
   const curFile = path.join(winAgent, 'install', 'current-version');
   const pkgJson = path.join(winAgent, 'install', 'releases', '1.5.0', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json');
@@ -329,9 +333,9 @@ test('resolvePiSpawnSpec reuses Electron executable with ELECTRON_RUN_AS_NODE=1 
   assert.equal(nonElectronSpec.command, 'node');
   assert.deepEqual(nonElectronSpec.envOverrides, {});
 
-  // Verify spawnPiChild applies envOverrides and overwrites case-variant keys on Windows.
+  // Verify spawnPiChild applies envOverrides, sets PI_EXTENSION_CHILD=1, and overwrites case-variant keys on Windows.
   const { child } = spawnPiChild({
-    args: ['-e', 'process.stdout.write(String(process.env.ELECTRON_RUN_AS_NODE || ""))'],
+    args: ['-e', 'process.stdout.write(JSON.stringify({e:process.env.ELECTRON_RUN_AS_NODE,c:process.env.PI_EXTENSION_CHILD}))'],
     cwd: os.tmpdir(),
     env: { ...process.env, electron_run_as_node: '0' },
     spec: {
@@ -350,7 +354,7 @@ test('resolvePiSpawnSpec reuses Electron executable with ELECTRON_RUN_AS_NODE=1 
       else reject(new Error(`child exited ${code}`));
     });
   });
-  assert.equal(out, '1');
+  assert.deepEqual(JSON.parse(out), { e: '1', c: '1' });
 });
 
 test('extension runs end-to-end in plain Pi CLI fallback, registers liveness, and cleans up worktrees on timeout and session_shutdown', async () => {

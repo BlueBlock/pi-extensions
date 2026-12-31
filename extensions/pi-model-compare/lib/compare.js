@@ -63,6 +63,8 @@ export function applyPiJsonEvent(state, rawLine, elapsedMs = 0) {
     }
     if (event.message.errorMessage) {
       state.error = capText(event.message.errorMessage, ERROR_CAP).text;
+    } else if (event.message.stopReason === 'error' || event.message.stopReason === 'aborted') {
+      state.error = state.error || `Model stopped with reason: ${event.message.stopReason}`;
     }
     return state;
   }

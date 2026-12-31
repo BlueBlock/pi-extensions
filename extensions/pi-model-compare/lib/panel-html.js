@@ -4,6 +4,48 @@
  * custom elements (`<pc-working>`, `<pc-status>`, `<pc-markdown>`).
  */
 
+export const COMPARE_PANEL_SOFT_CAP = 180 * 1024;
+
+/**
+ * Bound panel data so HTML + JSON always stay comfortably below PiChamber's
+ * 256 KB panel size limit even with 4 large model outputs.
+ */
+export function compactComparePanelData(run) {
+  if (!run || !Array.isArray(run.results)) {
+    return { prompt: '', parallel: false, running: false, results: [] };
+  }
+
+  const buildPayload = (promptLimit, textLimit, errorLimit) => ({
+    prompt: String(run.prompt || '').slice(0, promptLimit),
+    parallel: Boolean(run.parallel),
+    running: Boolean(run.running),
+    results: run.results.slice(0, 4).map((r) => ({
+      id: String(r.id || '').slice(0, 64),
+      model: String(r.model || '').slice(0, 160),
+      status: String(r.status || 'waiting'),
+      text: String(r.text || '').slice(0, textLimit),
+      truncated: Boolean(r.truncated) || String(r.text || '').length > textLimit,
+      error: String(r.error || '').slice(0, errorLimit),
+      totalMs: Number(r.totalMs || 0),
+      ttftMs: typeof r.ttftMs === 'number' ? r.ttftMs : null,
+      inputTokens: Number(r.inputTokens || 0),
+      outputTokens: Number(r.outputTokens || 0),
+      totalTokens: Number(r.totalTokens || 0),
+      tokPerSec: typeof r.tokPerSec === 'number' ? r.tokPerSec : null,
+    })),
+  });
+
+  const htmlBytes = Buffer.byteLength(COMPARE_PANEL_HTML, 'utf8');
+  let payload = buildPayload(4_000, 32_000, 2_000);
+  if (htmlBytes + Buffer.byteLength(JSON.stringify(payload), 'utf8') > COMPARE_PANEL_SOFT_CAP) {
+    payload = buildPayload(2_000, 16_000, 1_200);
+  }
+  if (htmlBytes + Buffer.byteLength(JSON.stringify(payload), 'utf8') > COMPARE_PANEL_SOFT_CAP) {
+    payload = buildPayload(1_000, 8_000, 800);
+  }
+  return payload;
+}
+
 export const COMPARE_PANEL_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -43,6 +85,14 @@ export const COMPARE_PANEL_HTML = `<!doctype html>
   .tab.active {
     border-color: var(--pc-accent);
     color: var(--pc-accent);
+  }
+  .tab.danger {
+    border-color: var(--pc-bad);
+    color: var(--pc-bad);
+  }
+  .tab:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
   .grid {
     display: grid;
@@ -105,6 +155,8 @@ export const COMPARE_PANEL_HTML = `<!doctype html>
         return;
       }
 
+      const isRunning = Boolean(data.running) || data.results.some((r) => r.status === 'working' || r.status === 'waiting');
+
       const head = document.createElement('div');
       head.className = 'head';
       const meta = document.createElement('div');
@@ -117,11 +169,25 @@ export const COMPARE_PANEL_HTML = `<!doctype html>
       gridBtn.className = 'tab' + (viewMode === 'grid' ? ' active' : '');
       gridBtn.textContent = 'Side by side';
       gridBtn.onclick = () => { viewMode = 'grid'; render(data); };
+      const stackBtn = document.createElement('button');
+      stackBtn.className = 'tab' + (viewMode === 'stack' ? ' active' : '');
+      stackBtn.textContent = 'Stacked';
+      stackBtn.onclick = () => { viewMode = 'stack'; render(data); };
       const newBtn = document.createElement('button');
       newBtn.className = 'tab';
       newBtn.textContent = 'New run';
+      newBtn.disabled = isRunning;
       newBtn.onclick = () => pichamber.run('compare').catch(() => {});
-      controls.append(gridBtn, newBtn);
+      controls.append(gridBtn, stackBtn, newBtn);
+
+      if (isRunning) {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.className = 'tab danger';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.onclick = () => pichamber.run('compare-cancel').catch(() => {});
+        controls.append(cancelBtn);
+      }
+
       head.append(meta, controls);
 
       const promptBox = document.createElement('div');
@@ -156,6 +222,11 @@ export const COMPARE_PANEL_HTML = `<!doctype html>
           const working = document.createElement('pc-working');
           working.setAttribute('label', 'Running…');
           card.append(working);
+          if (r.text) {
+            const liveMd = document.createElement('pc-markdown');
+            liveMd.text = r.text;
+            card.append(liveMd);
+          }
         } else if (r.status === 'failed') {
           const err = document.createElement('div');
           err.className = 'err';

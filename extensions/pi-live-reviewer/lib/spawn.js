@@ -13,8 +13,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 
+// --- BEGIN SHARED SPAWN CORE ---
 const MANAGED_PKG_SEGMENTS = ['@earendil-works', 'pi-coding-agent'];
 const SAFE_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
+export const CHILD_RECURSION_ENV_KEY = 'PI_EXTENSION_CHILD';
+
+export function getModelExtensionArgs(modelSpec) {
+  const spec = String(modelSpec || '').trim().toLowerCase();
+  if (spec.startsWith('llama.cpp/')) {
+    return ['-e', 'builtin:llama.cpp'];
+  }
+  return [];
+}
 
 function pickNodeRuntime(execPath, versions) {
   const execStr = String(execPath || '').trim();
@@ -116,7 +126,7 @@ export function resolvePiSpawnSpec({
  */
 export function killProcessTree(child, { platform = process.platform } = {}) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.killed) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       resolve();
       return;
     }
@@ -149,7 +159,7 @@ export function killProcessTree(child, { platform = process.platform } = {}) {
 
     const forceTimer = setTimeout(() => {
       try {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           if (platform !== 'win32' && Number.isInteger(pid) && pid > 0) {
             try {
               process.kill(-pid, 'SIGKILL');
@@ -174,9 +184,6 @@ export function killProcessTree(child, { platform = process.platform } = {}) {
   });
 }
 
-/**
- * Spawn a child `pi` CLI process with UTF-8 stdin piping and clean environment.
- */
 export function spawnPiChild({
   args,
   cwd,
@@ -188,12 +195,17 @@ export function spawnPiChild({
 } = {}) {
   const resolved = spec || resolvePiSpawnSpec({ platform, env, execPath, versions });
   const fullArgs = [...resolved.argsPrefix, ...(args || [])];
+  const childEnv = mergeEnv(env, {
+    ...(resolved.envOverrides || {}),
+    [CHILD_RECURSION_ENV_KEY]: '1',
+  });
   const child = spawn(resolved.command, fullArgs, {
     cwd,
-    env: mergeEnv(env, resolved.envOverrides),
+    env: childEnv,
     windowsHide: true,
     detached: platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   return { child, spec: resolved };
 }
+// --- END SHARED SPAWN CORE ---

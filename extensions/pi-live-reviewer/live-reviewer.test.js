@@ -13,6 +13,7 @@ import {
   capDiffForReview,
   collectWorkspaceDiff,
   isNoisyDiffPath,
+  isSensitiveDiffPath,
   parsePorcelainZ,
   splitUnifiedDiffByFile,
   synthesizeNewFileDiff,
@@ -35,7 +36,7 @@ import {
   formatFindingsForCoder,
   parseReviewResponse,
 } from './lib/reviewer.js';
-import { resolvePiSpawnSpec, spawnPiChild } from './lib/spawn.js';
+import { getModelExtensionArgs, resolvePiSpawnSpec, spawnPiChild } from './lib/spawn.js';
 import { createLiveReviewerExtension, extractProvider, suggestReviewerModel } from './index.js';
 
 function createDeferred() {
@@ -1322,4 +1323,231 @@ test('formatCliStatus shows ready before any review completes and reserves clean
     }),
     'Live Review: 1 crit',
   );
+});
+
+test('isSensitiveDiffPath and capDiffForReview exclude secrets/keys across root and nested paths while keeping safe templates', async () => {
+  const sensitiveCases = [
+    '.env',
+    '.env.local',
+    'apps/web/.env.production',
+    'certs/server.pem',
+    'deploy/tls/private.key',
+    'certs/client.p12',
+    'certs/client.pfx',
+    'java/truststore.jks',
+    'keys/id_rsa',
+    'infra/ssh/id_ed25519',
+    'infra/ssh/id_ed25519_deploy',
+    'config/credentials.json',
+    '.npmrc',
+    'deploy/.netrc',
+    'config/secrets.yaml',
+    'secrets.json',
+  ];
+  for (const p of sensitiveCases) {
+    assert.equal(isSensitiveDiffPath(p), true, `expected ${p} to be flagged sensitive`);
+  }
+
+  const safeCases = [
+    'src/auth.js',
+    '.env.example',
+    'apps/web/.env.sample',
+    'apps/web/.env.template',
+    'keys/id_ed25519.pub',
+    'config/secrets.yaml.example',
+    'src/keyboard.ts',
+  ];
+  for (const p of safeCases) {
+    assert.equal(isSensitiveDiffPath(p), false, `expected ${p} NOT to be flagged sensitive`);
+  }
+
+  const capped = capDiffForReview({
+    unifiedDiff: [
+      'diff --git a/.env.local b/.env.local',
+      '@@ -0,0 +1 @@',
+      '+OPENAI_API_KEY=sk-live-secret-never-leak',
+      'diff --git a/deploy/certs/server.pem b/deploy/certs/server.pem',
+      '@@ -0,0 +1 @@',
+      '+-----BEGIN PRIVATE KEY-----',
+      'diff --git "a/my dir/.env" "b/my dir/.env"',
+      '@@ -0,0 +1 @@',
+      '+QUOTED_PATH_SECRET=never-leak-quoted',
+      'diff --git a/.env b/renamed-public.txt',
+      '@@ -1 +1 @@',
+      '-OLD_ENV_SECRET=never-leak-rename',
+      '+renamed',
+      'diff --git a/src/app.js b/src/app.js',
+      '@@ -1 +1 @@',
+      '+export const ok = true;',
+    ].join('\n'),
+  });
+  assert.deepEqual(capped.includedFiles, ['src/app.js']);
+  assert.ok(capped.skippedFiles.includes('.env.local (skipped sensitive file)'));
+  assert.ok(capped.skippedFiles.includes('deploy/certs/server.pem (skipped sensitive file)'));
+  assert.ok(capped.skippedFiles.includes('my dir/.env (skipped sensitive file)'));
+  assert.ok(capped.skippedFiles.includes('renamed-public.txt (skipped sensitive file)'));
+  assert.doesNotMatch(capped.diffText, /sk-live-secret-never-leak/);
+  assert.doesNotMatch(capped.diffText, /BEGIN PRIVATE KEY/);
+  assert.doesNotMatch(capped.diffText, /never-leak-quoted/);
+  assert.doesNotMatch(capped.diffText, /never-leak-rename/);
+  assert.match(capped.diffText, /# Omitted\/Skipped Files/);
+  assert.match(capped.diffText, /- \.env\.local \(skipped sensitive file\)/);
+
+  // Real-git collectWorkspaceDiff never reads or leaks untracked sensitive files.
+  const execFileAsync = promisify(execFile);
+  const git = (cwd, args) => execFileAsync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-sens-'));
+  try {
+    await git(repoDir, ['init', '-b', 'main']);
+    await git(repoDir, ['config', 'user.name', 'Test User']);
+    await git(repoDir, ['config', 'user.email', 'test@example.invalid']);
+    await git(repoDir, ['config', 'commit.gpgsign', 'false']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    await fs.writeFile(path.join(repoDir, 'index.js'), 'export const a = 1;\n', 'utf8');
+    await git(repoDir, ['add', 'index.js']);
+    await git(repoDir, ['commit', '-m', 'init']);
+
+    await fs.mkdir(path.join(repoDir, 'nested', 'ssh'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, '.env'), 'DB_PASS=super-secret-env\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'nested', 'ssh', 'id_ed25519'), 'PRIVATE_SSH_KEY_MATERIAL\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'nested', 'tls.key'), 'PRIVATE_TLS_KEY_MATERIAL\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'index.js'), 'export const a = 2;\n', 'utf8');
+
+    const diff = await collectWorkspaceDiff({ cwd: repoDir, touchedFiles: ['.env', 'index.js'] });
+    assert.deepEqual(diff.includedFiles, ['index.js']);
+    assert.ok(diff.skippedFiles.includes('.env (skipped sensitive file)'));
+    assert.ok(diff.skippedFiles.includes('nested/ssh/id_ed25519 (skipped sensitive file)'));
+    assert.ok(diff.skippedFiles.includes('nested/tls.key (skipped sensitive file)'));
+    assert.doesNotMatch(diff.diffText, /super-secret-env/);
+    assert.doesNotMatch(diff.diffText, /PRIVATE_SSH_KEY_MATERIAL/);
+    assert.doesNotMatch(diff.diffText, /PRIVATE_TLS_KEY_MATERIAL/);
+  } finally {
+    await fs.rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('applyPiJsonEvent accumulates multi-turn usage for read_only_tools and preserves autoSent badge across reviews', async () => {
+  const st = { text: '', error: '', ttftMs: null, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  applyPiJsonEvent(st, JSON.stringify({
+    type: 'message_end',
+    message: { role: 'assistant', content: [], usage: { input: 200, output: 15, totalTokens: 215 } },
+  }), 100);
+  applyPiJsonEvent(st, JSON.stringify({
+    type: 'message_end',
+    message: { role: 'assistant', content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }], usage: { input: 350, output: 45, totalTokens: 395 } },
+  }), 400);
+  assert.equal(st.inputTokens, 550);
+  assert.equal(st.outputTokens, 60);
+  assert.equal(st.totalTokens, 610);
+
+  // Built-in llama.cpp extension arg & child recursion guard env.
+  assert.deepEqual(getModelExtensionArgs('llama.cpp/qwen3-coder'), ['-e', 'builtin:llama.cpp']);
+  assert.deepEqual(getModelExtensionArgs('LLAMA.CPP/devstral'), ['-e', 'builtin:llama.cpp']);
+  assert.deepEqual(getModelExtensionArgs('gpu-b/reviewer'), []);
+
+  // Verify autoSent badge stays true when the same Critical finding persists in a subsequent review.
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-autosent-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const panels = [];
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async (_ctx, panel) => { panels.push(panel); },
+    card: async () => {},
+  };
+
+  try {
+    const fakePi = createFakePi();
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'provider-a', id: 'coder' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'provider-a', id: 'coder' },
+          { provider: 'provider-b', id: 'reviewer' },
+        ],
+      },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    let rev = 0;
+    let reviewerCalls = 0;
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      autoSteerCooldownMs: 0,
+      collectDiff: async () => {
+        rev += 1;
+        if (rev === 3) {
+          // Only sensitive files changed -> must NOT invoke reviewer model!
+          return {
+            diffText: '# Omitted/Skipped Files\n- .env (skipped sensitive file)',
+            diffHash: 'sens-only',
+            includedFiles: [],
+            skippedFiles: ['.env (skipped sensitive file)'],
+            truncated: false,
+            byteLength: 58,
+            totalRawBytes: 0,
+            isGitRepo: true,
+            branch: 'main',
+          };
+        }
+        return {
+          diffText: `diff --git a/app.js b/app.js\n+eval(x_${rev});`,
+          diffHash: `dh-${rev}`,
+          includedFiles: ['app.js'],
+          skippedFiles: [],
+          truncated: false,
+          byteLength: 40,
+          totalRawBytes: 40,
+          isGitRepo: true,
+          branch: 'main',
+        };
+      },
+      runReviewer: async () => {
+        reviewerCalls += 1;
+        return {
+          text: JSON.stringify({
+            summary: 'Persistent critical',
+            findings: [
+              { severity: 'critical', file: 'app.js', line: 1, title: 'Dangerous eval', detail: 'Remote code execution', fix: 'Remove eval' },
+            ],
+          }),
+          durationMs: 50,
+          ttftMs: 10,
+          inputTokens: 10,
+          outputTokens: 10,
+          totalTokens: 20,
+          tokPerSec: 100,
+        };
+      },
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+
+    // Review 1: auto-sends Critical finding.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(panels[panels.length - 1].body.data.findings[0].sent, true);
+    assert.equal(panels[panels.length - 1].body.data.findings[0].autoSent, true);
+
+    // Review 2 (new diff, same persistent finding): must preserve autoSent: true!
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(panels[panels.length - 1].body.data.findings[0].sent, true);
+    assert.equal(panels[panels.length - 1].body.data.findings[0].autoSent, true);
+
+    // Review 3 (only sensitive files changed): must NOT invoke reviewer model!
+    assert.equal(reviewerCalls, 2);
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reviewerCalls, 2);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

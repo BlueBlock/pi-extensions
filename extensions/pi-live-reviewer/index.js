@@ -44,7 +44,7 @@ import {
   formatFindingsForCoder,
   parseReviewResponse,
 } from './lib/reviewer.js';
-import { killProcessTree, spawnPiChild } from './lib/spawn.js';
+import { CHILD_RECURSION_ENV_KEY, getModelExtensionArgs, killProcessTree, spawnPiChild } from './lib/spawn.js';
 
 export const PANEL_ID = 'live-reviewer';
 export const CONTROL_ID = 'live-review';
@@ -202,6 +202,7 @@ function defaultRunReviewerProcess({
       '-p',
       '--no-session',
       '--no-extensions',
+      ...getModelExtensionArgs(reviewerModel),
       '--no-skills',
       '--no-mcp',
       '--no-prompt-templates',
@@ -244,8 +245,9 @@ function defaultRunReviewerProcess({
     };
 
     const onAbort = () => {
-      void killProcessTree(child);
-      settleReject(Object.assign(new Error('Review aborted'), { aborted: true }));
+      void killProcessTree(child).finally(() => {
+        settleReject(Object.assign(new Error('Review aborted'), { aborted: true }));
+      });
     };
 
     if (signal) {
@@ -257,8 +259,9 @@ function defaultRunReviewerProcess({
     }
 
     const timer = setTimeout(() => {
-      void killProcessTree(child);
-      settleReject(new Error(`Reviewer timed out after ${Math.round(timeoutMs / 1000)}s`));
+      void killProcessTree(child).finally(() => {
+        settleReject(new Error(`Reviewer timed out after ${Math.round(timeoutMs / 1000)}s`));
+      });
     }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
 
@@ -328,6 +331,7 @@ export function createLiveReviewerExtension({
   now = () => Date.now(),
 } = {}) {
   return function liveReviewerExtension(pi) {
+    if (process.env[CHILD_RECURSION_ENV_KEY] === '1') return;
     let activeCtx = null;
     let releaseLiveness = () => {};
     let activeChild = null;
@@ -709,7 +713,7 @@ export function createLiveReviewerExtension({
           ...f,
           dismissed: dismissedFingerprints.has(f.fingerprint),
           sent: autoGuard.sentFingerprints.has(f.fingerprint),
-          autoSent: false,
+          autoSent: autoGuard.autoSentFingerprints.has(f.fingerprint),
         }));
 
         state.status = 'idle';
@@ -727,7 +731,7 @@ export function createLiveReviewerExtension({
         const targetCtx = activeCtx;
         const counts = countBySeverity(state.findings);
 
-        // Opt-in Auto-send Critical (off by default, guarded against ping-pong).
+        // Auto-send Critical (default: critical_only, guarded against ping-pong).
         if (targetCtx && state.enabled && state.autoSend === 'critical_only') {
           const decision = autoGuard.evaluate({
             mode: state.autoSend,
@@ -791,16 +795,23 @@ export function createLiveReviewerExtension({
         return 'cancelled_before_enqueue';
       }
 
-      if (!diff.diffText || !diff.diffHash) {
+      const onlySkippedFiles = Array.isArray(diff.includedFiles)
+        && diff.includedFiles.length === 0
+        && Array.isArray(diff.skippedFiles)
+        && diff.skippedFiles.length > 0;
+
+      if (!diff.diffText || !diff.diffHash || onlySkippedFiles) {
         if (force) {
-          state.summary = 'Working tree is clean — nothing to review.';
+          state.summary = onlySkippedFiles
+            ? 'Only skipped/sensitive files changed — nothing sent to reviewer.'
+            : 'Working tree is clean — nothing to review.';
           state.findings = [];
           state.diffFilesCount = 0;
           state.diffBytes = 0;
           state.diffTruncated = false;
           await syncUi(targetCtx);
           if (!getPiChamber()?.panel) {
-            targetCtx.ui?.notify?.('Live Reviewer: working tree is clean.', 'info');
+            targetCtx.ui?.notify?.(`Live Reviewer: ${state.summary}`, 'info');
           }
         }
         return 'empty_diff';
@@ -1009,11 +1020,15 @@ export function createLiveReviewerExtension({
 
     const shutdownCleanly = () => {
       clearDebounce();
+      const childToKill = activeChild;
       queue.cancelAll('session_shutdown');
-      if (activeChild) {
-        void killProcessTree(activeChild);
-        activeChild = null;
+      if (childToKill) {
+        void killProcessTree(childToKill);
       }
+      if (activeChild && activeChild !== childToKill) {
+        void killProcessTree(activeChild);
+      }
+      activeChild = null;
       releaseLiveness();
       releaseLiveness = () => {};
       if (activeCtx) {

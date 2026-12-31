@@ -11,6 +11,17 @@ export function slugify(value, fallback = 'decision') {
   return slug || fallback;
 }
 
+export function disambiguateSlug(baseSlug, existingSlugs) {
+  const cleanBase = slugify(baseSlug);
+  if (!existingSlugs || !existingSlugs.has(cleanBase)) return cleanBase;
+  for (let n = 2; n <= 999; n += 1) {
+    const suffix = `-${n}`;
+    const candidate = `${cleanBase.slice(0, 48 - suffix.length)}${suffix}`;
+    if (!existingSlugs.has(candidate)) return candidate;
+  }
+  return `${cleanBase.slice(0, 38)}-${Date.now().toString(36).slice(-6)}`;
+}
+
 export function buildDecisionEntry({
   format = 'deferred',
   title = '',
@@ -19,12 +30,15 @@ export function buildDecisionEntry({
   revisitTrigger = '',
   status = 'Deferred',
   date = new Date().toISOString().slice(0, 10),
+  slug: explicitSlug = '',
+  id: explicitId = '',
+  savedFileName = null,
 } = {}) {
   const cleanTitle = String(title || 'Untitled decision').trim();
   const cleanWhy = String(why || '(not recorded)').trim();
   const cleanAlt = String(alternative || 'None').trim();
   const cleanRevisit = String(revisitTrigger || 'TBD').trim();
-  const slug = slugify(cleanTitle);
+  const slug = explicitSlug ? slugify(explicitSlug) : slugify(cleanTitle);
 
   let markdown = '';
   if (format === 'adr') {
@@ -60,12 +74,14 @@ export function buildDecisionEntry({
   }
 
   return {
-    id: `decision-${slug}`.slice(0, 64),
+    id: (explicitId ? String(explicitId) : `decision-${slug}`).slice(0, 64),
     slug,
+    date,
     format,
     title: cleanTitle,
     status,
     markdown,
     fileName: `${date}-${slug}.md`,
+    savedFileName: savedFileName || null,
   };
 }

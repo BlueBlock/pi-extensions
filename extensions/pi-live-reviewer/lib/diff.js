@@ -49,6 +49,41 @@ const SKIPPED_DIFF_EXTENSIONS = new Set([
   '.wasm',
 ]);
 
+const SENSITIVE_DIFF_BASENAMES = new Set([
+  '.env',
+  '.envrc',
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.htpasswd',
+  '.dockercfg',
+  'credentials.json',
+  'service-account.json',
+  'service_account.json',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+]);
+
+const SAFE_TEMPLATE_SUFFIXES = [
+  '.example',
+  '.sample',
+  '.template',
+  '.dist',
+];
+
+const SENSITIVE_DIFF_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+  '.ppk',
+]);
+
 export function normalizeRepoPath(rawPath, cwd = '') {
   const value = String(rawPath || '').trim();
   if (!value) return '';
@@ -60,6 +95,28 @@ export function normalizeRepoPath(rawPath, cwd = '') {
     }
   }
   return rel.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+export function isSensitiveDiffPath(repoPath) {
+  const norm = normalizeRepoPath(repoPath).toLowerCase();
+  if (!norm) return false;
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  if (SENSITIVE_DIFF_BASENAMES.has(base)) return true;
+  if (base.startsWith('.env.')) {
+    if (SAFE_TEMPLATE_SUFFIXES.some((s) => base.endsWith(s))) return false;
+    return true;
+  }
+  if (base.startsWith('secrets.')) {
+    if (SAFE_TEMPLATE_SUFFIXES.some((s) => base.endsWith(s))) return false;
+    return true;
+  }
+  if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:[-_.].+)?$/.test(base) && !base.endsWith('.pub')) {
+    return true;
+  }
+  for (const ext of SENSITIVE_DIFF_EXTENSIONS) {
+    if (base.endsWith(ext)) return true;
+  }
+  return false;
 }
 
 export function isNoisyDiffPath(repoPath) {
@@ -117,19 +174,22 @@ export function splitUnifiedDiffByFile(diffText) {
   for (const line of lines) {
     if (line.startsWith('diff --git ')) {
       if (current) sections.push(current);
-      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      const filePath = normalizeRepoPath(match ? match[2] : line.slice('diff --git '.length));
-      current = { file: filePath, lines: [line] };
+      const quoted = /^diff --git "a\/((?:[^"\\]|\\.)+)" "b\/((?:[^"\\]|\\.)+)"$/.exec(line);
+      const plain = !quoted ? /^diff --git a\/(.+?) b\/(.+)$/.exec(line) : null;
+      const oldPath = normalizeRepoPath(quoted ? quoted[1] : (plain ? plain[1] : ''));
+      const filePath = normalizeRepoPath(quoted ? quoted[2] : (plain ? plain[2] : line.slice('diff --git '.length)));
+      current = { file: filePath, oldFile: oldPath, lines: [line] };
     } else if (current) {
       current.lines.push(line);
     } else if (line.trim()) {
-      current = { file: '(diff)', lines: [line] };
+      current = { file: '(diff)', oldFile: '', lines: [line] };
     }
   }
   if (current) sections.push(current);
 
   return sections.map((s) => ({
     file: s.file,
+    oldFile: s.oldFile || '',
     text: s.lines.join('\n'),
   }));
 }
@@ -185,6 +245,7 @@ export function sliceUtf8Bytes(text, maxBytes) {
 export function capDiffForReview({
   unifiedDiff = '',
   extraSections = [],
+  preSkippedFiles = [],
   focusFiles = [],
   maxBytes = DEFAULT_MAX_DIFF_BYTES,
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
@@ -207,6 +268,16 @@ export function capDiffForReview({
 
   const includedFiles = [];
   const skippedFiles = [];
+  const seenSkipped = new Set();
+  const recordSkipped = (entry) => {
+    if (!entry || seenSkipped.has(entry)) return;
+    seenSkipped.add(entry);
+    skippedFiles.push(entry);
+  };
+  for (const pre of Array.isArray(preSkippedFiles) ? preSkippedFiles : []) {
+    recordSkipped(String(pre || '').trim());
+  }
+
   const keptChunks = [];
   let totalRawBytes = 0;
   let usedBytes = 0;
@@ -216,8 +287,13 @@ export function capDiffForReview({
     const secBytes = Buffer.byteLength(sec.text, 'utf8');
     totalRawBytes += secBytes;
 
+    if (isSensitiveDiffPath(sec.file) || (sec.oldFile && isSensitiveDiffPath(sec.oldFile))) {
+      recordSkipped(`${sec.file} (skipped sensitive file)`);
+      continue;
+    }
+
     if (isNoisyDiffPath(sec.file)) {
-      skippedFiles.push(`${sec.file} (skipped lock/minified/binary)`);
+      recordSkipped(`${sec.file} (skipped lock/minified/binary)`);
       continue;
     }
 
@@ -236,7 +312,7 @@ export function capDiffForReview({
         includedFiles.push(sec.file);
         usedBytes = maxBytes;
       } else {
-        skippedFiles.push(`${sec.file} (omitted: diff budget reached)`);
+        recordSkipped(`${sec.file} (omitted: diff budget reached)`);
       }
       truncated = true;
       continue;
@@ -316,8 +392,14 @@ export async function collectWorkspaceDiff({
 
   if (!isGitRepo) {
     const extraSections = [];
-    for (const rel of focusFiles.slice(0, DEFAULT_MAX_UNTRACKED_FILES)) {
+    const preSkippedFiles = [];
+    for (const rel of focusFiles) {
+      if (isSensitiveDiffPath(rel)) {
+        preSkippedFiles.push(`${rel} (skipped sensitive file)`);
+        continue;
+      }
       if (isNoisyDiffPath(rel)) continue;
+      if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) continue;
       try {
         const abs = path.resolve(canonicalWorkDir, rel);
         const content = await fs.readFile(abs, 'utf8');
@@ -331,6 +413,7 @@ export async function collectWorkspaceDiff({
     }
     const capped = capDiffForReview({
       extraSections,
+      preSkippedFiles,
       focusFiles,
       maxBytes,
       maxFileBytes,
@@ -372,9 +455,16 @@ export async function collectWorkspaceDiff({
 
   const coveredFiles = new Set(splitUnifiedDiffByFile(unifiedDiff).map((s) => s.file));
   const extraSections = [];
+  const preSkippedFiles = [];
 
   const tryAddUntrackedFile = async (rel) => {
-    if (!rel || coveredFiles.has(rel) || isNoisyDiffPath(rel)) return false;
+    if (!rel || coveredFiles.has(rel)) return false;
+    if (isSensitiveDiffPath(rel)) {
+      preSkippedFiles.push(`${rel} (skipped sensitive file)`);
+      coveredFiles.add(rel);
+      return false;
+    }
+    if (isNoisyDiffPath(rel)) return false;
     const abs = path.resolve(gitRoot, rel);
     const relCheck = path.relative(gitRoot, abs);
     if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) return false;
@@ -401,7 +491,11 @@ export async function collectWorkspaceDiff({
     const { untracked } = parsePorcelainZ(stdout);
     const orderedUntracked = [...untracked].sort((a, b) => (focusSet.has(a) ? 0 : 1) - (focusSet.has(b) ? 0 : 1));
     for (const rel of orderedUntracked) {
-      if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) break;
+      if (isSensitiveDiffPath(rel)) {
+        await tryAddUntrackedFile(rel);
+        continue;
+      }
+      if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) continue;
       await tryAddUntrackedFile(rel);
     }
   } catch {
@@ -411,8 +505,8 @@ export async function collectWorkspaceDiff({
   // Safeguard: include any non-noisy, non-ignored untracked touched file still
   // missing from unifiedDiff / extraSections (e.g., if git status failed).
   for (const rel of gitFocusFiles) {
-    if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) break;
     if (coveredFiles.has(rel) || isNoisyDiffPath(rel)) continue;
+    if (!isSensitiveDiffPath(rel) && extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) continue;
     try {
       const ignored = await execGit(gitRoot, ['check-ignore', '-q', '--', rel]).then(() => true).catch(() => false);
       if (ignored) continue;
@@ -427,6 +521,7 @@ export async function collectWorkspaceDiff({
   const capped = capDiffForReview({
     unifiedDiff,
     extraSections,
+    preSkippedFiles,
     focusFiles: gitFocusFiles,
     maxBytes,
     maxFileBytes,

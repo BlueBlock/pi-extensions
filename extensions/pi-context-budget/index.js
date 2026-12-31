@@ -6,8 +6,8 @@
  * - `pichamber.panel` (`context-budget`): live breakdown + compact action
  * - `pichamber.control` (`ctx-budget`): compact composer pill with %
  * - `pichamber.form`: custom-instruction compaction dialog
- * Tracks compaction lifecycle events (`session_before_compact` / `session_compact`)
- * instead of assuming async compact returned immediately.
+ * Tracks compaction lifecycle events (`session_before_compact` / `session_compact`
+ * / `session_compact_failed`) instead of assuming async compact returned immediately.
  */
 
 import {
@@ -25,7 +25,60 @@ function getPiChamber() {
   return api && typeof api === 'object' ? api : null;
 }
 
-function readSnapshot(ctx) {
+/**
+ * Resolve active tool definitions from Pi's SDK (`pi.getActiveTools()` returns
+ * active tool names, `pi.getAllTools()` returns full `ToolInfo` definitions),
+ * retaining a backwards-compatible fallback for legacy/mock `ctx.getActiveTools()`.
+ */
+export function resolveActiveTools(pi, ctx) {
+  try {
+    const hasAll = typeof pi?.getAllTools === 'function';
+    const hasActive = typeof pi?.getActiveTools === 'function';
+
+    if (hasAll) {
+      const allList = pi.getAllTools() || [];
+      const allByName = new Map();
+      for (const info of Array.isArray(allList) ? allList : []) {
+        if (info && typeof info === 'object' && info.name) {
+          allByName.set(String(info.name), info);
+        }
+      }
+      if (hasActive) {
+        const activeList = pi.getActiveTools() || [];
+        const resolved = [];
+        for (const item of Array.isArray(activeList) ? activeList : []) {
+          if (typeof item === 'string') {
+            resolved.push(allByName.get(item) || { name: item });
+          } else if (item && typeof item === 'object') {
+            const full = item.name ? allByName.get(String(item.name)) : null;
+            resolved.push(full ? { ...full, ...item } : item);
+          }
+        }
+        return resolved;
+      }
+      return Array.isArray(allList) ? allList : [];
+    }
+
+    if (hasActive) {
+      const activeList = pi.getActiveTools() || [];
+      return (Array.isArray(activeList) ? activeList : [])
+        .map((item) => (typeof item === 'string' ? { name: item } : item))
+        .filter(Boolean);
+    }
+
+    if (typeof ctx?.getActiveTools === 'function') {
+      const legacy = ctx.getActiveTools() || [];
+      return (Array.isArray(legacy) ? legacy : [])
+        .map((item) => (typeof item === 'string' ? { name: item } : item))
+        .filter(Boolean);
+    }
+  } catch {
+    // Non-fatal fallback.
+  }
+  return [];
+}
+
+function readSnapshot(pi, ctx) {
   let systemPrompt = '';
   try {
     systemPrompt = typeof ctx?.getSystemPrompt === 'function' ? (ctx.getSystemPrompt() || '') : '';
@@ -33,12 +86,7 @@ function readSnapshot(ctx) {
     systemPrompt = '';
   }
 
-  let tools = [];
-  try {
-    tools = typeof ctx?.getActiveTools === 'function' ? (ctx.getActiveTools() || []) : [];
-  } catch {
-    tools = [];
-  }
+  const tools = resolveActiveTools(pi, ctx);
 
   let messages = [];
   try {
@@ -92,7 +140,7 @@ function buildPanelPayload(budget, compactState) {
     {
       label: 'Compaction',
       value: compactState,
-      tone: compactState === 'compacting' ? 'info' : 'neutral',
+      tone: compactState === 'compacting' ? 'info' : (compactState === 'failed' ? 'warning' : 'neutral'),
     },
   ];
   if (budget.excludedCount > 0) {
@@ -167,7 +215,7 @@ export default function contextBudgetExtension(pi) {
   let lastBudget = computeContextBudget({});
 
   const refresh = async (ctx, { notifyCli = false } = {}) => {
-    lastBudget = readSnapshot(ctx);
+    lastBudget = readSnapshot(pi, ctx);
     const pichamber = getPiChamber();
     if (!pichamber?.panel) {
       if (notifyCli) ctx?.ui?.notify?.(formatCliReport(lastBudget, { compactState }), 'info');
@@ -223,17 +271,22 @@ export default function contextBudgetExtension(pi) {
 
     compactState = 'compacting';
     await refresh(ctx);
-    ctx.compact({
-      customInstructions: instructions || undefined,
-      onComplete: () => {
-        compactState = 'completed';
-        void refresh(ctx);
-      },
-      onError: () => {
-        compactState = 'failed';
-        void refresh(ctx);
-      },
-    });
+    try {
+      ctx.compact({
+        customInstructions: instructions || undefined,
+        onComplete: () => {
+          compactState = 'completed';
+          void refresh(ctx);
+        },
+        onError: (err) => {
+          compactState = err?.aborted ? 'idle' : 'failed';
+          void refresh(ctx);
+        },
+      });
+    } catch {
+      compactState = 'failed';
+      await refresh(ctx);
+    }
   };
 
   pi.on('session_start', (_event, ctx) => {
@@ -252,6 +305,10 @@ export default function contextBudgetExtension(pi) {
   });
   pi.on('session_compact', (_event, ctx) => {
     compactState = 'completed';
+    void refresh(ctx);
+  });
+  pi.on('session_compact_failed', (event, ctx) => {
+    compactState = event?.aborted ? 'idle' : 'failed';
     void refresh(ctx);
   });
 

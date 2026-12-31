@@ -13,9 +13,9 @@ All 6 extensions together register **4 PiChamber rail panels**, fitting PiChambe
 | :--- | :--- | :---: | :--- |
 | **[`pi-live-reviewer`](extensions/pi-live-reviewer)** | `/live-review`, `/live-review-rules` | Yes | Async over-the-shoulder shadow code reviewer on a second model/GPU with autonomous Critical self-improvement, loop guardrails, and toggleable language checklists |
 | **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | `/bakeoff` | Yes | Two-model full-tool coding bakeoff in isolated temporary detached git worktrees with live tool telemetry, verification command execution, side-by-side diffs, and 1-click branch/patch winner apply |
-| **[`pi-model-compare`](extensions/pi-model-compare)** | `/compare` | Yes | Side-by-side prompt A/B panel for 2–4 models; sequential and `--no-tools` by default to prevent single-GPU VRAM thrashing |
+| **[`pi-model-compare`](extensions/pi-model-compare)** | `/compare`, `/compare-cancel` | Yes | Side-by-side prompt A/B panel for 2–4 models; sequential and `--no-tools` by default to prevent single-GPU VRAM thrashing |
 | **[`pi-context-budget`](extensions/pi-context-budget)** | `/context`, `/context-compact` | Yes | Estimated context-window breakdown (`char/4`), threshold warning, composer pill, and async custom-instruction `/compact` helper |
-| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | *(automatic)* | No | Zero-token reliability guard that strips empty 0-token/unknown-finish assistant turns (protecting local KV cache) and aborts spin loops after 2 consecutive empties |
+| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | `/empty-guard` *(automatic)* | No | Zero-token reliability guard that strips empty 0-token/unknown-finish assistant turns (protecting local KV cache) and aborts spin loops after 2 consecutive empties |
 | **[`pi-decision-capture`](extensions/pi-decision-capture)** | `/capture` | No | Structured ADR, Deferred/Won't-Do, and `AGENTS.md` rule capture form, chat card, and `.pi/decisions` saver |
 
 ---
@@ -31,7 +31,7 @@ pi install git:github.com/BlueBlock/pi-extensions
 To pin a specific release tag or commit:
 
 ```bash
-pi install git:github.com/BlueBlock/pi-extensions@v1.0.3
+pi install git:github.com/BlueBlock/pi-extensions@v1.0.4
 ```
 
 ### Option 2: Install only specific extensions (selective `settings.json` filter)
@@ -101,7 +101,7 @@ Requires Node.js 20+. No `npm install` needed:
 npm test
 ```
 
-`npm test` syntax-checks every JavaScript file, verifies all declared `pi.extensions` entrypoints, checks that offline panel HTML contains zero external CDN URLs, and runs the full `node --test` suite across all 6 extensions.
+`npm test` syntax-checks every JavaScript file, verifies root and sub-package `pi.extensions` / `pichamber.apiVersion: 1` manifests, enforces PiChamber form/ID/command contracts and shared `lib/spawn.js` parity, checks that offline panel HTML and worst-case compacted payloads contain zero external CDN URLs and stay under 256 KB, and runs the full `node --test` suite across all 6 extensions.
 
 ## Privacy & Supply-Chain Stewardship
 

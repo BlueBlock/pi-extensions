@@ -142,6 +142,7 @@ export class AutoSteerGuard {
     this.maxConsecutive = Math.max(1, Number(maxConsecutive) || DEFAULT_MAX_CONSECUTIVE_AUTO_STEERS);
     this._now = now;
     this.sentFingerprints = new Set();
+    this.autoSentFingerprints = new Set();
     this.sentDiffHashes = new Set();
     this.lastSentAt = 0;
     this.consecutiveCount = 0;
@@ -165,6 +166,7 @@ export class AutoSteerGuard {
 
   resetSession() {
     this.sentFingerprints.clear();
+    this.autoSentFingerprints.clear();
     this.sentDiffHashes.clear();
     this.lastSentAt = 0;
     this.consecutiveCount = 0;
@@ -213,7 +215,10 @@ export class AutoSteerGuard {
     this.consecutiveCount += 1;
     if (diffHash) this.sentDiffHashes.add(diffHash);
     for (const f of findings) {
-      if (f?.fingerprint) this.sentFingerprints.add(f.fingerprint);
+      if (f?.fingerprint) {
+        this.sentFingerprints.add(f.fingerprint);
+        this.autoSentFingerprints.add(f.fingerprint);
+      }
     }
     if (this.consecutiveCount >= this.maxConsecutive) {
       this.pausedByCap = true;

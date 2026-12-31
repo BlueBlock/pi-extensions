@@ -1,6 +1,6 @@
 {
   "name": "empty-assistant-guard-pi",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "MIT",
   "type": "module",
   "description": "Zero-token Pi/PiChamber guard that strips empty 0-token/unknown-finish assistant turns and aborts after 2 consecutive empties.",
