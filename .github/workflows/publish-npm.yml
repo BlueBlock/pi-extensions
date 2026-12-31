@@ -1,0 +1,54 @@
+name: Publish to npm (OIDC Provenance)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (pack & verify only; skip npm publish)'
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Pack & Publish (@blueblock/pi-extensions)
+    if: github.event_name == 'workflow_dispatch' || vars.NPM_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js (npm OIDC Trusted Publishing)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify release tag matches package.json version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "$RELEASE_TAG" != "v$PKG_VERSION" ]; then
+            echo "Release tag ($RELEASE_TAG) does not match package.json version (v$PKG_VERSION)."
+            exit 1
+          fi
+
+      - name: Run contract checks and unit tests
+        run: npm test
+
+      - name: Inspect npm tarball contents
+        run: npm pack --dry-run
+
+      - name: Publish with GitHub Actions OIDC provenance
+        if: github.event_name == 'release' || inputs.dry_run == false
+        run: npm publish --provenance --access public

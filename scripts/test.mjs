@@ -64,6 +64,10 @@ for (const dirName of extDirs) {
   if (!fs.existsSync(pkgPath)) {
     throw new Error(`Missing sub-package manifest: extensions/${dirName}/package.json`);
   }
+  const readmePath = path.join(extRoot, 'README.md');
+  if (!fs.existsSync(readmePath) || fs.readFileSync(readmePath, 'utf8').trim().length === 0) {
+    throw new Error(`Missing or empty per-extension README: extensions/${dirName}/README.md`);
+  }
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   if (pkg.type !== 'module') {
     throw new Error(`extensions/${dirName}/package.json must set "type": "module".`);

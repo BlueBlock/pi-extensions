@@ -53,7 +53,23 @@ If you only want `pi-live-reviewer` (or any subset), add a filtered package entr
 
 ### Option 3: Manual single-extension install
 
-Copy any single folder from `extensions/` (for example `extensions/pi-live-reviewer`) into `~/.pi/agent/extensions/`. Each subfolder ships its own standalone `package.json` and zero external dependencies.
+Copy any single folder from `extensions/` (for example `extensions/pi-live-reviewer`) into `~/.pi/agent/extensions/`. Each subfolder ships its own standalone `package.json`, dedicated `README.md`, and zero external dependencies.
+
+---
+
+## PiChamber Command Triggers (Keyboard Shortcuts)
+
+In PiChamber, you can bind frequently used extension commands to keyboard shortcuts via **Command Triggers** for instant 1-keystroke workflows:
+
+| Command Trigger | Extension | Recommended Use |
+| :--- | :--- | :--- |
+| `live-review-now` | `pi-live-reviewer` | Trigger an immediate shadow review of the active diff |
+| `live-review-branch` | `pi-live-reviewer` | Run a full Pre-PR adversarial review of the current branch vs base |
+| `live-review-toggle` | `pi-live-reviewer` | Pause or resume automatic background reviews |
+| `context-compact` | `pi-context-budget` | Open quick-preset async compaction when context gets tight |
+| `capture` | `pi-decision-capture` | Capture an ADR, Deferred/Won't-Do entry, or `AGENTS.md` rule |
+| `bakeoff` | `pi-worktree-bakeoff` | Launch a two-model (or `--thinking`) isolated git worktree bakeoff |
+| `compare` | `pi-model-compare` | Open a side-by-side or Blind A/B prompt comparison |
 
 ---
 
