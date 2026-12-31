@@ -87,6 +87,12 @@ Run two full-tool coding models head-to-head on the same task without risking yo
 
 ---
 
+## Compatibility
+
+- **Pi CLI & PiChamber (`pichamber.apiVersion: 1`):** Every extension uses standard Pi SDK and PiChamber API v1 primitives and degrades cleanly in plain Pi CLI.
+- **PiChamber version note for `pi-live-reviewer`:** Live streaming of extension-started idle coder turns (auto-send Critical or **Send to coder**) requires PiChamber with PR #370 (`main` / releases after `v1.1.4`). On `v1.1.4`, the coder turn still executes normally, and the reply appears after refreshing the view.
+- **New Session draft dialogs:** On PiChamber builds that do not yet render blocking extension `form` dialogs inside an empty New Session draft, open **Configure…** or **Review rules…** after sending the first prompt (or toggle language rules inline via `/live-review-rules csharp=off ...`). On multi-provider setups, `pi-live-reviewer` auto-enables without opening a dialog.
+
 ## Development & Testing
 
 Requires Node.js 20+. No `npm install` needed:
