@@ -293,14 +293,16 @@ export async function collectWorkspaceDiff({
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
 } = {}) {
   const workDir = cwd || process.cwd();
-  const focusFiles = [...new Set(touchedFiles.map((f) => normalizeRepoPath(f, workDir)).filter(Boolean))];
+  const canonicalWorkDir = await fs.realpath(workDir).catch(() => workDir);
+  const focusFiles = [...new Set(touchedFiles.map((f) => normalizeRepoPath(f, canonicalWorkDir)).filter(Boolean))];
 
   let isGitRepo = false;
-  let gitRoot = workDir;
+  let gitRoot = canonicalWorkDir;
   let branch = '';
   try {
-    const { stdout } = await execGit(workDir, ['rev-parse', '--show-toplevel']);
-    gitRoot = stdout.trim() || workDir;
+    const { stdout } = await execGit(canonicalWorkDir, ['rev-parse', '--show-toplevel']);
+    const rawGitRoot = stdout.trim() || canonicalWorkDir;
+    gitRoot = await fs.realpath(rawGitRoot).catch(() => rawGitRoot);
     isGitRepo = true;
     try {
       const br = await execGit(gitRoot, ['branch', '--show-current']);
@@ -317,7 +319,7 @@ export async function collectWorkspaceDiff({
     for (const rel of focusFiles.slice(0, DEFAULT_MAX_UNTRACKED_FILES)) {
       if (isNoisyDiffPath(rel)) continue;
       try {
-        const abs = path.resolve(workDir, rel);
+        const abs = path.resolve(canonicalWorkDir, rel);
         const content = await fs.readFile(abs, 'utf8');
         extraSections.push({
           file: rel,
@@ -333,21 +335,22 @@ export async function collectWorkspaceDiff({
       maxBytes,
       maxFileBytes,
     });
-    return { ...capped, isGitRepo: false, branch: '', gitRoot: workDir };
+    return { ...capped, isGitRepo: false, branch: '', gitRoot: canonicalWorkDir };
   }
 
-  // Normalize touched files relative to gitRoot so subdirectory cwds prioritize
-  // and match git-reported repo paths accurately.
-  const gitFocusFiles = [...new Set(
-    touchedFiles
-      .map((f) => {
-        const raw = String(f || '').trim();
-        if (!raw) return '';
-        const abs = path.isAbsolute(raw) ? raw : path.resolve(workDir, raw);
-        return normalizeRepoPath(abs, gitRoot);
-      })
-      .filter(Boolean),
-  )];
+  // Normalize touched files relative to canonical gitRoot so Windows 8.3 short
+  // paths, macOS /var symlinks, and subdirectory cwds match git paths reliably.
+  const resolvedFocus = await Promise.all(
+    touchedFiles.map(async (f) => {
+      const raw = String(f || '').trim();
+      if (!raw) return '';
+      const abs = path.isAbsolute(raw)
+        ? await fs.realpath(raw).catch(() => raw)
+        : path.resolve(canonicalWorkDir, raw);
+      return normalizeRepoPath(abs, gitRoot);
+    }),
+  );
+  const gitFocusFiles = [...new Set(resolvedFocus.filter(Boolean))];
   const focusSet = new Set(gitFocusFiles);
 
   let unifiedDiff = '';
