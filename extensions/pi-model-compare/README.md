@@ -4,6 +4,8 @@ Side-by-side prompt A/B panel for 2–4 local or API models in the Pi coding age
 
 Runs `--no-tools` and **sequential by default** so single-GPU local setups never thrash VRAM, with optional parallel opt-in for multi-GPU or remote endpoints. Zero default prompt token overhead.
 
+![pi-model-compare three-model side-by-side panel with TTFT/throughput metrics, Judge summary, and Switch/Copy/Load actions](../../docs/images/model-compare.png)
+
 ## Key Features
 
 - **Model dropdown slots & per-slot `--thinking`:** Pick 2–4 models directly from Pi's available model registry (or enter a custom comma-separated list) and set `--thinking` levels (`default` / `off` / `low` / `medium` / `high`).

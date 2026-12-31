@@ -4,6 +4,8 @@ Async over-the-shoulder shadow and Pre-PR branch code reviewer for the Pi coding
 
 Runs on a **second model or GPU** while your primary coder works — adding **zero LLM tools** and **zero system-prompt tokens** to the coder session, and making **zero calls** on Q&A or read-only turns.
 
+![pi-live-reviewer split view showing Critical chat card, composer pills, scope tabs, and Critical/Warning findings](../../docs/images/live-reviewer.png)
+
 ## Key Features
 
 - **Automatic dual-provider setup:** On a fresh session with a second configured provider, `pi-live-reviewer` auto-picks a separate-provider reviewer model and enables itself (`Live Review: On`) without a blocking setup dialog. Single-provider machines stay safely paused until configured.
@@ -13,6 +15,18 @@ Runs on a **second model or GPU** while your primary coder works — adding **ze
 - **10 toggleable language & infra checklists (`/live-review-rules`):** Built-in high-signal bug & security rules for **C# / .NET**, **Rust**, **TypeScript / JS**, **PowerShell**, **Python**, **Go**, **Docker / CI / IaC**, **SQL / Migrations**, **C / C++**, and **Bash / Shell** — injected **only** when matching files appear in the diff.
 - **Sensitive-file protection by default:** Automatically excludes `.env`, `.env.*` (allowing `.example`/`.sample`/`.template`/`.dist`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, SSH private keys (`id_rsa`, `id_ed25519*`), `credentials.json`, `.npmrc`, `.netrc`, and `secrets.*` — including quoted git diff paths and renames — before anything leaves your workspace.
 - **Read-only child execution & usage tracking:** Runs child `pi` processes read-only (`--no-tools` by default, or `read,grep,find,ls` in `read_only_tools` mode with live step telemetry), automatically enables `-e builtin:llama.cpp` for `llama.cpp/*` models, reports child token usage to Pi's session ledger, and renders injected messages via a native `pi-live-reviewer` message renderer.
+
+## Screenshots
+
+### Diff-Hunk Detail View (`pichamber.onItem`)
+
+Clicking any finding in the panel or the Critical chat card opens its focused detail view with the syntax-colored git diff hunk and **Send to coder**, **Draft in composer**, **Suppress in repo rules**, and **Dismiss** actions:
+
+![pi-live-reviewer diff-hunk detail view showing syntax-colored diff hunk and finding actions](../../docs/images/live-reviewer-detail.png)
+
+### Toggleable Language & Infra Checklists (`/live-review-rules`)
+
+![pi-live-reviewer language rules dialog with 10 toggleable best-practice checklists](../../docs/images/live-reviewer-rules.png)
 
 ## Commands
 

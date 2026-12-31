@@ -4,6 +4,8 @@ Structured ADR, Deferred/Won't-Do, and `AGENTS.md` rule capture extension for th
 
 Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 
+![pi-decision-capture persisted ADR chat card in PiChamber with Markdown preview and Edit / Save to .pi/decisions actions](../../docs/images/decision-capture.png)
+
 ## Key Features
 
 - **Three structured formats:**

@@ -4,6 +4,8 @@ Two-model (or same-model `--thinking`) full-tool coding bakeoff in isolated temp
 
 Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 
+![pi-worktree-bakeoff expanded two-column comparison with Judge verdict, passing verify badges, tool steps, and per-file diff tabs](../../docs/images/worktree-bakeoff.png)
+
 ## Key Features
 
 - **Isolated detached git worktrees:** Both contenders run in separate temporary worktrees under `os.tmpdir()/pi-bakeoff` so your primary working tree stays untouched while both agents edit, build, and run tools freely.

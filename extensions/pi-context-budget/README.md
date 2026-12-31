@@ -4,6 +4,8 @@ Live context-window breakdown, KV cache hit efficiency, Top 5 Context Hogs inspe
 
 Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 
+![pi-context-budget rail panel showing provider usage, KV cache hit efficiency, category breakdown, Top 5 context hogs, and composer pill](../../docs/images/context-budget.png)
+
 ## Key Features
 
 - **Honest dual accounting:** Displays authoritative provider token usage whenever available alongside a transparent character-based (`~4 chars/token`) category breakdown — never conflating rough estimates with provider totals.
