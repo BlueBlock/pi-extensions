@@ -1,0 +1,364 @@
+/**
+ * Pure review prompt builder, Pi JSONL stream accumulator, resilient structured
+ * findings parser, fingerprinting, and coder-injection message formatting for
+ * pi-live-reviewer.
+ */
+
+import * as crypto from 'node:crypto';
+import {
+  DEFAULT_LANGUAGE_RULES,
+  buildLanguageGuidanceSection,
+  detectMatchingLanguagePacks,
+} from './languages.js';
+
+export const SEVERITIES = Object.freeze(['critical', 'warning', 'suggestion']);
+const SEVERITY_RANK = Object.freeze({ critical: 0, warning: 1, suggestion: 2 });
+export const MAX_FINDINGS = 24;
+export const ERROR_CAP = 2000;
+
+export function normalizeSeverity(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'critical' || s === 'error' || s === 'high' || s === 'blocker' || s === 'bug' || s === 'security') {
+    return 'critical';
+  }
+  if (s === 'warning' || s === 'warn' || s === 'medium') {
+    return 'warning';
+  }
+  return 'suggestion';
+}
+
+/**
+ * Compute a stable deduplication fingerprint for a finding.
+ * Deliberately excludes line numbers so minor shifts on subsequent turns do
+ * not defeat dismissed-finding or auto-steer loop guards.
+ */
+export function computeFindingFingerprint(finding) {
+  const severity = normalizeSeverity(finding?.severity);
+  const file = String(finding?.file || '').trim().replace(/\\/g, '/').toLowerCase();
+  const titleNorm = String(finding?.title || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const key = `${severity}|${file}|${titleNorm}`;
+  return crypto.createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
+ * Build an in-progress shadow review prompt tuned to flag real defects while
+ * ignoring unfinished cross-file wiring mid-refactor.
+ */
+export function buildReviewPrompt({
+  diffText,
+  branch = '',
+  touchedFiles = [],
+  includedFiles = [],
+  languageRules = DEFAULT_LANGUAGE_RULES,
+  projectRules = '',
+  triggerReason = 'turn_end',
+  truncated = false,
+} = {}) {
+  const matchedPacks = detectMatchingLanguagePacks({
+    files: includedFiles.length > 0 ? includedFiles : touchedFiles,
+    diffText,
+    languageRules,
+  });
+  const languageSection = buildLanguageGuidanceSection(matchedPacks);
+  const cleanProjectRules = String(projectRules || '').trim();
+
+  const contextLines = [
+    'You are an asynchronous "over-the-shoulder" code reviewer watching an IN-PROGRESS coding session.',
+    'Review the working diff below and report ONLY high-signal issues.',
+    '',
+    'Focus on:',
+    '- critical: crashes, data corruption, security vulnerabilities (injection, SSRF, auth bypass, path traversal, unsafe deserialization, weak/broken crypto, leaked secrets/credentials), broken contracts/APIs, race conditions, deadlocks, or wrong business logic.',
+    '- warning: edge-case bugs, unhandled error paths, resource/process leaks, or subtle regressions.',
+    '- suggestion: concise, high-leverage improvements (at most 3).',
+    ...(languageSection ? ['', languageSection] : []),
+    ...(cleanProjectRules ? ['', 'Project-specific review rules (.pi/live-reviewer-rules.md):', cleanProjectRules] : []),
+    '',
+    'IMPORTANT — This is an IN-PROGRESS diff:',
+    '- IGNORE temporary incomplete cross-file wiring (e.g., new helpers/exports not yet imported everywhere, work-in-progress TODOs, formatting/style nits, or missing docs/tests not yet written).',
+    '- If there are no genuine issues worth interrupting for, return an empty "findings" array.',
+    '',
+    'Respond with ONLY a single JSON object (no prose before or after) matching this schema:',
+    '{',
+    '  "summary": "One concise sentence summarizing the diff health",',
+    '  "findings": [',
+    '    {',
+    '      "severity": "critical" | "warning" | "suggestion",',
+    '      "file": "relative/path.ext",',
+    '      "line": 42,',
+    '      "title": "Short specific title (<= 80 chars)",',
+    '      "detail": "Why this is a concrete bug or risk (1-3 sentences)",',
+    '      "fix": "Concrete minimal fix (1-2 sentences)"',
+    '    }',
+    '  ]',
+    '}',
+  ];
+
+  const meta = [];
+  if (branch) meta.push(`Branch: ${branch}`);
+  meta.push(`Trigger: ${triggerReason}`);
+  if (touchedFiles.length > 0) meta.push(`Recently modified: ${touchedFiles.slice(0, 12).join(', ')}`);
+  if (matchedPacks.length > 0) meta.push(`Language rules: ${matchedPacks.map((p) => p.label).join(', ')}`);
+  if (cleanProjectRules) meta.push('Project rules: .pi/live-reviewer-rules.md');
+  if (truncated) meta.push('Note: diff was capped to fit review budget.');
+
+  return [
+    contextLines.join('\n'),
+    '',
+    `Context: ${meta.join(' | ')}`,
+    '',
+    '```diff',
+    String(diffText || '').trim(),
+    '```',
+  ].join('\n');
+}
+
+/**
+ * Parse a single `pi --mode json -p --no-session` stdout JSONL event line.
+ */
+export function applyPiJsonEvent(state, rawLine, elapsedMs = 0) {
+  const line = String(rawLine || '').trim();
+  if (!line) return state;
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return state;
+  }
+  if (!event || typeof event !== 'object') return state;
+
+  if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
+    const delta = String(event.assistantMessageEvent.delta || '');
+    if (delta) {
+      if (state.ttftMs === null) state.ttftMs = Math.max(0, Math.round(elapsedMs));
+      state.text += delta;
+    }
+    return state;
+  }
+
+  if (event.type === 'message_end' && event.message?.role === 'assistant') {
+    const blocks = Array.isArray(event.message.content) ? event.message.content : [];
+    const joined = blocks
+      .filter((b) => b && b.type === 'text')
+      .map((b) => String(b.text || ''))
+      .join('');
+    if (joined) {
+      if (state.ttftMs === null) state.ttftMs = Math.max(0, Math.round(elapsedMs));
+      state.text = joined;
+    }
+    if (event.message.usage && typeof event.message.usage === 'object') {
+      const u = event.message.usage;
+      state.inputTokens = Number(u.input || 0) || state.inputTokens;
+      state.outputTokens = Number(u.output || 0) || state.outputTokens;
+      state.totalTokens = Number(u.totalTokens || 0) || (state.inputTokens + state.outputTokens);
+    }
+    if (event.message.errorMessage) {
+      state.error = String(event.message.errorMessage).slice(0, ERROR_CAP);
+    } else if (event.message.stopReason === 'error' || event.message.stopReason === 'aborted') {
+      state.error = state.error || `Reviewer stopped with reason: ${event.message.stopReason}`;
+    }
+    return state;
+  }
+
+  if (event.type === 'error' || event.type === 'session_error') {
+    const msg = event.message || event.error || 'Reviewer run failed';
+    state.error = (typeof msg === 'string' ? msg : JSON.stringify(msg)).slice(0, ERROR_CAP);
+  }
+
+  return state;
+}
+
+function extractFirstJsonObject(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+
+  // 1. Direct JSON parse.
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+
+  // 2. Fenced ```json ... ``` or ``` ... ``` block.
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match;
+  while ((match = fenceRegex.exec(text)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+
+  // 3. Balanced top-level `{ ... }` scan.
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(text.slice(start, i + 1));
+          if (parsed && typeof parsed === 'object') return parsed;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeFinding(raw, index) {
+  if (!raw || typeof raw !== 'object') return null;
+  const severity = normalizeSeverity(raw.severity || raw.level);
+  const file = String(raw.file || raw.path || '').trim().replace(/\\/g, '/').slice(0, 200);
+  const lineNum = Number(raw.line);
+  const line = Number.isInteger(lineNum) && lineNum > 0 && lineNum < 1_000_000 ? lineNum : null;
+  const title = String(raw.title || raw.summary || raw.message || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const detail = String(raw.detail || raw.description || raw.explanation || '').trim().slice(0, 1200);
+  const fix = String(raw.fix || raw.recommendation || raw.suggestion || '').trim().slice(0, 600);
+  if (!title && !detail) return null;
+
+  const finalTitle = title || detail.slice(0, 80);
+  const fp = computeFindingFingerprint({ severity, file, title: finalTitle });
+  return {
+    id: `f-${fp}-${index}`,
+    fingerprint: fp,
+    severity,
+    file,
+    line,
+    title: finalTitle,
+    detail: detail || finalTitle,
+    fix,
+  };
+}
+
+/**
+ * Parse a reviewer response (strict JSON preferred, resilient prose fallback).
+ */
+export function parseReviewResponse(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) {
+    return { summary: 'No output from reviewer.', findings: [], parsedAsJson: false };
+  }
+
+  const parsed = extractFirstJsonObject(text);
+  if (parsed && (Array.isArray(parsed.findings) || typeof parsed.summary === 'string')) {
+    const rawList = Array.isArray(parsed.findings) ? parsed.findings : [];
+    const seenFp = new Set();
+    const findings = [];
+    for (let i = 0; i < rawList.length && findings.length < MAX_FINDINGS; i += 1) {
+      const normalized = normalizeFinding(rawList[i], i + 1);
+      if (!normalized || seenFp.has(normalized.fingerprint)) continue;
+      seenFp.add(normalized.fingerprint);
+      findings.push(normalized);
+    }
+    findings.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+    const summary = String(parsed.summary || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      || (findings.length === 0 ? 'No blocking issues found in current diff.' : `${findings.length} finding(s) reported.`);
+    return { summary, findings, parsedAsJson: true };
+  }
+
+  // Fallback for non-JSON responses: look for tagged bullets like `[CRITICAL] ...`
+  const fallbackFindings = [];
+  const linePattern = /^[-*•]?\s*\[(critical|warning|warn|suggestion|high|error)\]\s*(.+)$/i;
+  for (const line of text.split(/\r?\n/)) {
+    const m = linePattern.exec(line.trim());
+    if (!m) continue;
+    const item = normalizeFinding({ severity: m[1], title: m[2], detail: m[2] }, fallbackFindings.length + 1);
+    if (item && fallbackFindings.length < MAX_FINDINGS) fallbackFindings.push(item);
+  }
+  if (fallbackFindings.length > 0) {
+    fallbackFindings.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+    return {
+      summary: `${fallbackFindings.length} finding(s) parsed from text response.`,
+      findings: fallbackFindings,
+      parsedAsJson: false,
+    };
+  }
+
+  // Treat clean/no-issue prose as 0 findings; otherwise surface summary without fabricating criticals.
+  if (/\b(no issues|looks good|lgtm|no findings|no bugs|clean diff)\b/i.test(text)) {
+    return { summary: text.split(/\r?\n/)[0].slice(0, 240), findings: [], parsedAsJson: false };
+  }
+
+  const fallbackNote = normalizeFinding({
+    severity: 'suggestion',
+    title: 'Unstructured reviewer note',
+    detail: text.slice(0, 1000),
+  }, 1);
+  return {
+    summary: 'Reviewer returned unstructured text (shown as suggestion).',
+    findings: fallbackNote ? [fallbackNote] : [],
+    parsedAsJson: false,
+  };
+}
+
+export function countBySeverity(findings) {
+  const counts = { critical: 0, warning: 0, suggestion: 0, total: 0 };
+  for (const f of findings || []) {
+    if (f?.dismissed) continue;
+    const sev = normalizeSeverity(f?.severity);
+    counts[sev] += 1;
+    counts.total += 1;
+  }
+  return counts;
+}
+
+/**
+ * Format one or more findings into a concise, actionable message injected into
+ * the coding session via `pi.sendMessage`.
+ */
+export function formatFindingsForCoder(findings, { reviewerModel = '', autoSent = false } = {}) {
+  const items = (findings || []).filter(Boolean);
+  if (items.length === 0) return '';
+  const header = autoSent
+    ? `[Live Reviewer — Auto-flagged Critical finding(s) from ${reviewerModel || 'shadow reviewer'}]`
+    : `[Live Reviewer feedback from ${reviewerModel || 'shadow reviewer'}]`;
+
+  const lines = [
+    header,
+    'Please verify and address the following issue(s) found in the current working diff (ignore if already resolved or intentional):',
+    '',
+  ];
+  for (const f of items) {
+    const loc = f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : '(general)';
+    lines.push(`- [${String(f.severity || 'warning').toUpperCase()}] ${loc} — ${f.title}`);
+    if (f.detail && f.detail !== f.title) lines.push(`  Detail: ${f.detail}`);
+    if (f.fix) lines.push(`  Suggested fix: ${f.fix}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatCliStatus(state) {
+  if (!state.enabled) return 'Live Review: off';
+  if (state.status === 'reviewing') return `Live Review: reviewing (${state.reviewerModel || 'unconfigured'})…`;
+  if (state.status === 'error') return `Live Review: error (${String(state.lastError || '').slice(0, 60)})`;
+  const counts = countBySeverity(state.findings);
+  if (counts.total === 0) return `Live Review: clean (${state.reviewerModel || 'on'})`;
+  const parts = [];
+  if (counts.critical > 0) parts.push(`${counts.critical} crit`);
+  if (counts.warning > 0) parts.push(`${counts.warning} warn`);
+  if (counts.suggestion > 0) parts.push(`${counts.suggestion} sug`);
+  return `Live Review: ${parts.join(' · ')}`;
+}

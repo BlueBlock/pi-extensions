@@ -1,0 +1,24 @@
+{
+  "name": "pi-decision-capture",
+  "version": "1.0.1",
+  "license": "MIT",
+  "type": "module",
+  "description": "Structured ADR, Deferred/Won't-Do, and AGENTS.md rule capture command and card for PiChamber and Pi CLI.",
+  "keywords": [
+    "pi-package",
+    "pichamber"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-decision-capture"
+  }
+}

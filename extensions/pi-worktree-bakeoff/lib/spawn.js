@@ -1,0 +1,291 @@
+/**
+ * Windows-safe Pi CLI spawning, verify-command execution, and process-tree
+ * termination helpers for pi-worktree-bakeoff.
+ */
+
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+
+const MANAGED_PKG_SEGMENTS = ['@earendil-works', 'pi-coding-agent'];
+const SAFE_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
+
+function pickNodeRuntime(execPath, versions) {
+  const execStr = String(execPath || '').trim();
+  const base = path.basename(execStr).toLowerCase();
+  if (base === 'node' || base === 'node.exe' || base === 'bun' || base === 'bun.exe') {
+    return { command: execStr, envOverrides: {} };
+  }
+  if (versions?.electron && execStr) {
+    return { command: execStr, envOverrides: { ELECTRON_RUN_AS_NODE: '1' } };
+  }
+  return { command: 'node', envOverrides: {} };
+}
+
+function mergeEnv(baseEnv, overrides) {
+  const merged = { ...(baseEnv || {}) };
+  if (!overrides) return merged;
+  for (const [key, value] of Object.entries(overrides)) {
+    const lower = key.toLowerCase();
+    for (const existingKey of Object.keys(merged)) {
+      if (existingKey.toLowerCase() === lower && existingKey !== key) {
+        delete merged[existingKey];
+      }
+    }
+    merged[key] = value;
+  }
+  return merged;
+}
+
+export function resolvePiSpawnSpec({
+  platform = process.platform,
+  env = process.env,
+  homeDir = os.homedir(),
+  execPath = process.execPath,
+  versions = process.versions,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+} = {}) {
+  const override = String(env?.PI_EXTENSION_SPAWN_BIN || '').trim();
+  if (override) {
+    return { command: override, argsPrefix: [], envOverrides: {}, usesCmd: false };
+  }
+
+  const runtime = pickNodeRuntime(execPath, versions);
+  const agentDir = String(env?.PI_CODING_AGENT_DIR || '').trim() || path.join(homeDir, '.pi', 'agent');
+
+  try {
+    const installRoot = path.join(agentDir, 'install');
+    const currentFile = path.join(installRoot, 'current-version');
+    if (existsSync(currentFile)) {
+      const version = String(readFileSync(currentFile, 'utf8') || '').trim();
+      if (version && version !== '.' && version !== '..' && SAFE_VERSION_PATTERN.test(version)) {
+        const pkgDir = path.join(installRoot, 'releases', version, 'node_modules', ...MANAGED_PKG_SEGMENTS);
+        const pkgJsonPath = path.join(pkgDir, 'package.json');
+        if (existsSync(pkgJsonPath)) {
+          const pkg = JSON.parse(String(readFileSync(pkgJsonPath, 'utf8')));
+          const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.pi;
+          if (typeof binRel === 'string' && binRel.trim()) {
+            const cliPath = path.resolve(pkgDir, binRel);
+            const relCheck = path.relative(pkgDir, cliPath);
+            if (!relCheck.startsWith('..') && !path.isAbsolute(relCheck) && existsSync(cliPath)) {
+              return { command: runtime.command, argsPrefix: [cliPath], envOverrides: runtime.envOverrides, usesCmd: false };
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through.
+  }
+
+  try {
+    const launcherPath = path.join(agentDir, 'bin', 'pi-launcher.js');
+    if (existsSync(launcherPath)) {
+      return { command: runtime.command, argsPrefix: [launcherPath], envOverrides: runtime.envOverrides, usesCmd: false };
+    }
+  } catch {
+    // Fall through.
+  }
+
+  if (platform === 'win32') {
+    const comspec = String(env?.ComSpec || env?.COMSPEC || 'cmd.exe');
+    return { command: comspec, argsPrefix: ['/d', '/s', '/c', 'pi'], envOverrides: {}, usesCmd: true };
+  }
+
+  return { command: 'pi', argsPrefix: [], envOverrides: {}, usesCmd: false };
+}
+
+/**
+ * Terminate a child process and every grandchild it spawned (critical on
+ * Windows so temp git worktree directories have zero lingering open handles).
+ */
+export function killProcessTree(child, { platform = process.platform } = {}) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null) {
+      resolve();
+      return;
+    }
+
+    const pid = child.pid;
+    if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 5000,
+      }, () => {
+        try { child.kill(); } catch {}
+        resolve();
+      });
+      return;
+    }
+
+    try {
+      if (platform !== 'win32' && Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(-pid, 'SIGTERM');
+        } catch {
+          child.kill('SIGTERM');
+        }
+      } else {
+        child.kill('SIGTERM');
+      }
+    } catch {
+      // Ignore.
+    }
+
+    const forceTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null) {
+          if (platform !== 'win32' && Number.isInteger(pid) && pid > 0) {
+            try {
+              process.kill(-pid, 'SIGKILL');
+            } catch {
+              child.kill('SIGKILL');
+            }
+          } else {
+            child.kill('SIGKILL');
+          }
+        }
+      } catch {
+        // Ignore.
+      }
+      resolve();
+    }, 1500);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    child.once('close', () => {
+      clearTimeout(forceTimer);
+      resolve();
+    });
+  });
+}
+
+export function spawnPiChild({
+  args,
+  cwd,
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  versions = process.versions,
+  spec,
+} = {}) {
+  const resolved = spec || resolvePiSpawnSpec({ platform, env, execPath, versions });
+  const fullArgs = [...resolved.argsPrefix, ...(args || [])];
+  const child = spawn(resolved.command, fullArgs, {
+    cwd,
+    env: mergeEnv(env, resolved.envOverrides),
+    windowsHide: true,
+    detached: platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return { child, spec: resolved };
+}
+
+/**
+ * Run a user-supplied verification/test shell command inside an isolated
+ * contender worktree with timeout, abort support, and bounded output capture.
+ */
+export function runShellVerify({
+  command,
+  cwd,
+  signal,
+  timeoutMs = 120_000,
+  maxOutputChars = 4000,
+  platform = process.platform,
+  onChild = () => {},
+} = {}) {
+  return new Promise((resolve) => {
+    const cmdText = String(command || '').trim();
+    if (!cmdText) {
+      resolve({ status: 'skipped', exitCode: null, durationMs: 0, output: '' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    let settled = false;
+    let output = '';
+
+    const shellCmd = platform === 'win32'
+      ? (process.env.ComSpec || 'cmd.exe')
+      : '/bin/sh';
+    const shellArgs = platform === 'win32'
+      ? ['/d', '/s', '/c', `"${cmdText}"`]
+      : ['-lc', cmdText];
+
+    let child;
+    try {
+      child = spawn(shellCmd, shellArgs, {
+        cwd,
+        env: { ...process.env },
+        windowsHide: true,
+        windowsVerbatimArguments: platform === 'win32',
+        detached: platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      resolve({
+        status: 'failed',
+        exitCode: -1,
+        durationMs: 0,
+        output: String(error?.message || error || 'Failed to spawn verify command').slice(0, maxOutputChars),
+      });
+      return;
+    }
+
+    onChild(child);
+
+    const appendTail = (chunk) => {
+      output += chunk.toString('utf8');
+      if (output.length > maxOutputChars * 2) {
+        output = output.slice(-maxOutputChars * 2);
+      }
+    };
+
+    const finish = (status, exitCode, extra = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      onChild(null);
+      const combined = extra ? `${output}\n${extra}`.trim() : output.trim();
+      const tail = combined.length > maxOutputChars
+        ? `…[truncated]\n${combined.slice(-maxOutputChars)}`
+        : combined;
+      resolve({
+        status,
+        exitCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        output: tail,
+      });
+    };
+
+    const onAbort = () => {
+      void killProcessTree(child, { platform }).finally(() => {
+        finish('cancelled', null, 'Verification cancelled.');
+      });
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      void killProcessTree(child, { platform }).finally(() => {
+        finish('timeout', null, `Verification timed out after ${Math.round(timeoutMs / 1000)}s.`);
+      });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout.on('data', appendTail);
+    child.stderr.on('data', appendTail);
+    child.on('error', (err) => finish('failed', -1, err?.message || 'Verify command error'));
+    child.on('close', (code) => {
+      finish(code === 0 ? 'passed' : 'failed', typeof code === 'number' ? code : -1);
+    });
+  });
+}

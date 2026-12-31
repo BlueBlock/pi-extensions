@@ -1,0 +1,1247 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import test from 'node:test';
+
+import {
+  DEFAULT_MAX_DIFF_BYTES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_UNTRACKED_FILES,
+  capDiffForReview,
+  isNoisyDiffPath,
+  parsePorcelainZ,
+  splitUnifiedDiffByFile,
+  synthesizeNewFileDiff,
+} from './lib/diff.js';
+import {
+  DEFAULT_LANGUAGE_RULES,
+  LANGUAGE_RULE_PACKS,
+  detectMatchingLanguagePacks,
+  formatEnabledLanguageSummary,
+  normalizeLanguageRules,
+  parseLanguageRuleArgs,
+} from './lib/languages.js';
+import { LIVE_REVIEWER_PANEL_HTML, compactPanelData } from './lib/panel-html.js';
+import { AutoSteerGuard, SingleFlightReviewQueue } from './lib/queue.js';
+import {
+  applyPiJsonEvent,
+  buildReviewPrompt,
+  computeFindingFingerprint,
+  formatFindingsForCoder,
+  parseReviewResponse,
+} from './lib/reviewer.js';
+import { resolvePiSpawnSpec, spawnPiChild } from './lib/spawn.js';
+import { createLiveReviewerExtension, extractProvider, suggestReviewerModel } from './index.js';
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createFakePi() {
+  const handlers = new Map();
+  const commands = new Map();
+  const sentMessages = [];
+  const registeredTools = [];
+  return {
+    handlers,
+    commands,
+    sentMessages,
+    registeredTools,
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerCommand(name, spec) {
+      commands.set(name, spec);
+    },
+    registerTool(spec) {
+      registeredTools.push(spec);
+    },
+    sendMessage(msg, opts) {
+      sentMessages.push({ msg, opts });
+    },
+    async emit(event, payload, ctx) {
+      for (const fn of handlers.get(event) || []) {
+        await fn(payload, ctx);
+      }
+    },
+  };
+}
+
+test('diff capping filters lockfiles/binaries, prioritizes focus files, and enforces byte budget', () => {
+  assert.equal(DEFAULT_MAX_DIFF_BYTES, 64 * 1024);
+  assert.equal(DEFAULT_MAX_FILE_BYTES, 16 * 1024);
+  assert.equal(DEFAULT_MAX_UNTRACKED_FILES, 12);
+  assert.equal(isNoisyDiffPath('package-lock.json'), true);
+  assert.equal(isNoisyDiffPath('assets/logo.png'), true);
+  assert.equal(isNoisyDiffPath('src/auth.js'), false);
+
+  const unifiedDiff = [
+    'diff --git a/package-lock.json b/package-lock.json',
+    '@@ -1 +1 @@',
+    `+${'lock'.repeat(200)}`,
+    'diff --git a/src/other.js b/src/other.js',
+    '@@ -1 +1 @@',
+    `+${'a'.repeat(1200)}`,
+    'diff --git a/src/focus.js b/src/focus.js',
+    '@@ -1 +1 @@',
+    '+const safe = true;',
+  ].join('\n');
+
+  const res = capDiffForReview({
+    unifiedDiff,
+    focusFiles: ['src/focus.js'],
+    maxBytes: 900,
+    maxFileBytes: 600,
+  });
+
+  assert.equal(res.includedFiles[0], 'src/focus.js');
+  assert.ok(res.skippedFiles.some((s) => s.includes('package-lock.json')));
+  assert.equal(res.truncated, true);
+  assert.ok(res.diffHash.length === 16);
+  assert.match(res.diffText, /src\/focus\.js/);
+  assert.match(res.diffText, /diff capped/);
+});
+
+test('parsePorcelainZ handles modified, renamed, and untracked entries and binary omission', () => {
+  const raw = ' M src/a.js\0R  src/new.js\0src/old.js\0?? src/created.js\0';
+  const parsed = parsePorcelainZ(raw);
+  assert.deepEqual(parsed.modified, ['src/a.js', 'src/new.js']);
+  assert.deepEqual(parsed.untracked, ['src/created.js']);
+
+  const textDiff = synthesizeNewFileDiff('src/created.js', 'line1\nline2', 100);
+  assert.match(textDiff, /\+line1/);
+  assert.equal(splitUnifiedDiffByFile(textDiff).length, 1);
+
+  const binDiff = synthesizeNewFileDiff('blob.dat', 'abc\0def', 100);
+  assert.match(binDiff, /binary omitted/);
+});
+
+test('JSONL accumulator catches text_delta, usage, TTFT, and stopReason error on exit 0', () => {
+  const st = { text: '', error: '', ttftMs: null, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  applyPiJsonEvent(st, JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: '{"summary":"ok"' } }), 95);
+  applyPiJsonEvent(st, JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }], usage: { input: 50, output: 12, totalTokens: 62 } } }), 310);
+  assert.equal(st.ttftMs, 95);
+  assert.equal(st.outputTokens, 12);
+  assert.equal(st.error, '');
+
+  const errSt = { text: '', error: '', ttftMs: null, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  applyPiJsonEvent(errSt, JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', content: [] } }), 40);
+  assert.match(errSt.error, /error/);
+});
+
+test('parseReviewResponse handles fenced JSON, sorts by severity, deduplicates, and falls back on prose', () => {
+  const raw = 'Here is the review:\n```json\n' + JSON.stringify({
+    summary: 'Found one SQL injection and one minor suggestion.',
+    findings: [
+      { severity: 'suggestion', file: 'a.js', line: 10, title: 'Simplify loop', detail: 'Use Map', fix: 'Replace array scan' },
+      { severity: 'critical', file: 'db.js', line: 42, title: 'SQL injection in filter', detail: 'Interpolated input', fix: 'Use parameterized query' },
+      { severity: 'CRITICAL', file: 'db.js', line: 99, title: 'SQL injection in filter', detail: 'Duplicate on shifted line', fix: 'Use parameterized query' },
+    ],
+  }) + '\n```';
+
+  const parsed = parseReviewResponse(raw);
+  assert.equal(parsed.parsedAsJson, true);
+  assert.equal(parsed.findings.length, 2);
+  assert.equal(parsed.findings[0].severity, 'critical');
+  assert.equal(parsed.findings[1].severity, 'suggestion');
+  assert.equal(
+    computeFindingFingerprint({ severity: 'critical', file: 'db.js', line: 42, title: 'SQL injection in filter' }),
+    computeFindingFingerprint({ severity: 'critical', file: 'db.js', line: 108, title: 'SQL injection in filter!' }),
+  );
+
+  const tagged = parseReviewResponse('- [CRITICAL] Missing auth check in /admin\n- [WARNING] Unclosed handle');
+  assert.equal(tagged.parsedAsJson, false);
+  assert.equal(tagged.findings.length, 2);
+  assert.equal(tagged.findings[0].severity, 'critical');
+
+  const lgtm = parseReviewResponse('Looks good, no issues found.');
+  assert.equal(lgtm.findings.length, 0);
+
+  const prompt = buildReviewPrompt({ diffText: '+const x = 1;', branch: 'feat/test', touchedFiles: ['a.js'] });
+  assert.match(prompt, /IN-PROGRESS/i);
+  assert.match(prompt, /temporary incomplete cross-file wiring/i);
+});
+
+test('SingleFlightReviewQueue aborts superseded run, never overlaps, and runs only latest diff', async () => {
+  const runs = [];
+  const completed = [];
+  const superseded = [];
+  const deferreds = new Map();
+
+  const queue = new SingleFlightReviewQueue({
+    executor: (job, signal) => {
+      const d = createDeferred();
+      runs.push({ id: job.id, hash: job.diffHash });
+      deferreds.set(job.id, d);
+      signal.addEventListener('abort', () => {
+        d.reject(new Error('aborted'));
+      }, { once: true });
+      return d.promise;
+    },
+    onComplete: (result, job) => completed.push({ id: job.id, result }),
+    onSuperseded: (oldJob, newJob) => superseded.push([oldJob.id, newJob.id]),
+  });
+
+  assert.equal(queue.enqueue({ id: 'r1', diffHash: 'h1' }), 'started');
+  // Duplicate hash while in-flight is ignored.
+  assert.equal(queue.enqueue({ id: 'r1-dup', diffHash: 'h1' }), 'deduped_in_flight');
+  // Two newer diffs arrive while r1 is running -> r2 is replaced by r3!
+  assert.equal(queue.enqueue({ id: 'r2', diffHash: 'h2' }), 'superseded_active');
+  assert.equal(queue.enqueue({ id: 'r3', diffHash: 'h3' }), 'superseded_active');
+
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Only r1 and r3 should have executed (r2 was coalesced away).
+  assert.deepEqual(runs.map((r) => r.id), ['r1', 'r3']);
+  assert.deepEqual(superseded, [['r1', 'r2']]);
+
+  deferreds.get('r3').resolve('ok-3');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(completed, [{ id: 'r3', result: 'ok-3' }]);
+  assert.equal(queue.isRunning, false);
+});
+
+test('AutoSteerGuard enforces off-default, fingerprint dedupe, diff dedupe, cooldown, and consecutive cap reset on human input', () => {
+  let clock = 100_000;
+  const guard = new AutoSteerGuard({
+    cooldownMs: 30_000,
+    maxConsecutive: 2,
+    now: () => clock,
+  });
+
+  const critA = { id: 'f1', fingerprint: 'fp-a', severity: 'critical', title: 'Bug A' };
+  const critB = { id: 'f2', fingerprint: 'fp-b', severity: 'critical', title: 'Bug B' };
+  const critC = { id: 'f3', fingerprint: 'fp-c', severity: 'critical', title: 'Bug C' };
+  const warn1 = { id: 'f4', fingerprint: 'fp-w', severity: 'warning', title: 'Warn 1' };
+
+  // Off by default.
+  assert.equal(guard.evaluate({ mode: 'off', diffHash: 'd1', findings: [critA] }).allow, false);
+
+  // Warning alone is never auto-sent.
+  assert.equal(guard.evaluate({ mode: 'critical_only', diffHash: 'd1', findings: [warn1] }).allow, false);
+
+  // First critical allowed.
+  const first = guard.evaluate({ mode: 'critical_only', diffHash: 'd1', findings: [critA, warn1] });
+  assert.equal(first.allow, true);
+  assert.deepEqual(first.findings.map((f) => f.id), ['f1']);
+  guard.recordSent({ diffHash: 'd1', findings: first.findings });
+
+  // Same diff blocked.
+  assert.equal(guard.evaluate({ mode: 'critical_only', diffHash: 'd1', findings: [critB] }).reason, 'diff_already_steered');
+
+  // Cooldown blocks immediate second steer even on a new diff.
+  clock += 5_000;
+  assert.equal(guard.evaluate({ mode: 'critical_only', diffHash: 'd2', findings: [critB] }).reason, 'cooldown_active');
+
+  // After cooldown, same fingerprint critA is deduped, but critB is allowed.
+  clock += 30_000;
+  const second = guard.evaluate({ mode: 'critical_only', diffHash: 'd2', findings: [critA, critB] });
+  assert.equal(second.allow, true);
+  assert.deepEqual(second.findings.map((f) => f.id), ['f2']);
+  guard.recordSent({ diffHash: 'd2', findings: second.findings });
+
+  // Consecutive cap (2) now triggers circuit breaker.
+  clock += 60_000;
+  const capped = guard.evaluate({ mode: 'critical_only', diffHash: 'd3', findings: [critC] });
+  assert.equal(capped.allow, false);
+  assert.equal(capped.reason, 'max_consecutive_reached');
+
+  // Human input resets the consecutive circuit breaker (while keeping fingerprint dedupe!).
+  guard.noteHumanInput();
+  const afterHuman = guard.evaluate({ mode: 'critical_only', diffHash: 'd3', findings: [critA, critC] });
+  assert.equal(afterHuman.allow, true);
+  assert.deepEqual(afterHuman.findings.map((f) => f.id), ['f3']);
+});
+
+test('resolvePiSpawnSpec resolves Windows managed CLI without cmd.exe and falls back cleanly', () => {
+  const winAgent = 'C:\\Users\\tester\\.pi\\agent';
+  const curFile = path.join(winAgent, 'install', 'current-version');
+  const pkgJson = path.join(winAgent, 'install', 'releases', '1.5.0', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json');
+  const cliJs = path.resolve(path.dirname(pkgJson), 'dist/cli.js');
+  const files = new Map([
+    [curFile, '1.5.0\n'],
+    [pkgJson, JSON.stringify({ bin: { pi: 'dist/cli.js' } })],
+    [cliJs, '// cli'],
+  ]);
+
+  const spec = resolvePiSpawnSpec({
+    platform: 'win32',
+    env: { PI_CODING_AGENT_DIR: winAgent },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    versions: { node: '22.14.0' },
+    existsSync: (p) => files.has(p),
+    readFileSync: (p) => files.get(p),
+  });
+  assert.equal(spec.usesCmd, false);
+  assert.equal(spec.command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(spec.argsPrefix, [cliJs]);
+  assert.deepEqual(spec.envOverrides, {});
+
+  // Under packaged Electron on clean Windows (no system `node` on PATH), reuse
+  // process.execPath with ELECTRON_RUN_AS_NODE=1 for both managed CLI and launcher.
+  const electronExe = 'C:\\Program Files\\PiChamber Custom\\PiChamber Custom.exe';
+  const electronCli = resolvePiSpawnSpec({
+    platform: 'win32',
+    env: { PI_CODING_AGENT_DIR: winAgent },
+    execPath: electronExe,
+    versions: { node: '22.14.0', electron: '35.0.0' },
+    existsSync: (p) => files.has(p),
+    readFileSync: (p) => files.get(p),
+  });
+  assert.equal(electronCli.usesCmd, false);
+  assert.equal(electronCli.command, electronExe);
+  assert.deepEqual(electronCli.argsPrefix, [cliJs]);
+  assert.deepEqual(electronCli.envOverrides, { ELECTRON_RUN_AS_NODE: '1' });
+
+  const launcherJs = path.join(winAgent, 'bin', 'pi-launcher.js');
+  const electronLauncher = resolvePiSpawnSpec({
+    platform: 'win32',
+    env: { PI_CODING_AGENT_DIR: winAgent },
+    execPath: electronExe,
+    versions: { node: '22.14.0', electron: '35.0.0' },
+    existsSync: (p) => p === launcherJs,
+    readFileSync: () => '',
+  });
+  assert.equal(electronLauncher.usesCmd, false);
+  assert.equal(electronLauncher.command, electronExe);
+  assert.deepEqual(electronLauncher.argsPrefix, [launcherJs]);
+  assert.deepEqual(electronLauncher.envOverrides, { ELECTRON_RUN_AS_NODE: '1' });
+
+  // Non-Electron unknown embedder still falls back to `node` without Electron env.
+  const nonElectron = resolvePiSpawnSpec({
+    platform: 'win32',
+    env: { PI_CODING_AGENT_DIR: winAgent },
+    execPath: 'C:\\CustomHost\\host.exe',
+    versions: { node: '22.14.0' },
+    existsSync: (p) => p === launcherJs,
+    readFileSync: () => '',
+  });
+  assert.equal(nonElectron.command, 'node');
+  assert.deepEqual(nonElectron.envOverrides, {});
+
+  const fallbackWin = resolvePiSpawnSpec({
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    versions: { electron: '35.0.0' },
+    existsSync: () => false,
+  });
+  assert.equal(fallbackWin.usesCmd, true);
+  assert.equal(fallbackWin.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(fallbackWin.envOverrides, {});
+
+  const posix = resolvePiSpawnSpec({
+    platform: 'linux',
+    env: {},
+    existsSync: () => false,
+  });
+  assert.equal(posix.command, 'pi');
+  assert.equal(posix.usesCmd, false);
+  assert.deepEqual(posix.envOverrides, {});
+});
+
+test('spawnPiChild propagates envOverrides and normalizes case-variant keys', async () => {
+  const { child } = spawnPiChild({
+    args: ['-e', 'process.stdout.write(String(process.env.ELECTRON_RUN_AS_NODE || ""))'],
+    cwd: os.tmpdir(),
+    env: { ...process.env, electron_run_as_node: '0' },
+    spec: {
+      command: process.execPath,
+      argsPrefix: [],
+      envOverrides: { ELECTRON_RUN_AS_NODE: '1' },
+      usesCmd: false,
+    },
+  });
+
+  const out = await new Promise((resolve, reject) => {
+    let stdout = '';
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`child exited ${code}`));
+    });
+  });
+  assert.equal(out, '1');
+});
+
+test('panel HTML and compacted payload stay strictly offline and well under 256 KB', () => {
+  assert.doesNotMatch(LIVE_REVIEWER_PANEL_HTML, /https?:\/\//i);
+  assert.match(LIVE_REVIEWER_PANEL_HTML, /createElement\('pc-working'\)/);
+  assert.match(LIVE_REVIEWER_PANEL_HTML, /createElement\('pc-status'\)/);
+  assert.match(LIVE_REVIEWER_PANEL_HTML, /pichamber\.run/);
+  assert.match(LIVE_REVIEWER_PANEL_HTML, /live-review-rules/);
+
+  // Verify embedded panel script parses with zero syntax errors.
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(LIVE_REVIEWER_PANEL_HTML);
+  assert.ok(scriptMatch && scriptMatch[1]);
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+  const hugeFindings = Array.from({ length: 40 }, (_, i) => ({
+    id: `f-${i}`,
+    severity: 'warning',
+    file: 'src/long.js',
+    line: i + 1,
+    title: 't'.repeat(300),
+    detail: 'd'.repeat(5000),
+    fix: 'x'.repeat(2000),
+  }));
+  const data = compactPanelData({ enabled: true, findings: hugeFindings });
+  const totalBytes = Buffer.byteLength(LIVE_REVIEWER_PANEL_HTML, 'utf8') + Buffer.byteLength(JSON.stringify(data), 'utf8');
+  assert.ok(totalBytes < 160 * 1024, `expected payload < 160 KB, got ${totalBytes}`);
+});
+
+test('PiChamber mode wires composer menu, form initial values, panel badge/attention, and opt-in auto-send loop guard', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-pc-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const controls = [];
+  const panels = [];
+  const cards = [];
+  let formFieldsSeen = null;
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async (_ctx, ctrl) => { controls.push(ctrl); },
+    panel: async (_ctx, panel) => { panels.push(panel); },
+    card: async (_ctx, card) => { cards.push(card); },
+    form: async (_ctx, _title, fields) => {
+      formFieldsSeen = fields;
+      return {
+        enabled: 'true',
+        reviewerModel: 'gpu-b/reviewer-2',
+        triggerMode: 'turn_end',
+        debounceSec: '6',
+        toolMode: 'diff_only',
+        autoSend: 'critical_only',
+      };
+    },
+  };
+
+  try {
+    const fakePi = createFakePi();
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder-1' },
+      sessionManager: { getSessionId: () => 'sess-pc', getSessionFile: () => 'sess-pc.jsonl' },
+      isIdle: () => false,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    let hashSeq = 0;
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      autoSteerCooldownMs: 0,
+      maxConsecutiveAutoSteers: 1,
+      collectDiff: async () => ({
+        diffText: `diff --git a/a.js b/a.js\n+const v = ${++hashSeq};`,
+        diffHash: `dh-${hashSeq}`,
+        includedFiles: ['a.js'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 40,
+        totalRawBytes: 40,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async () => ({
+        text: JSON.stringify({
+          summary: 'Critical issue',
+          findings: [
+            { severity: 'critical', file: 'a.js', line: 1, title: `Crit #${hashSeq}`, detail: 'Real bug', fix: 'Fix it' },
+          ],
+        }),
+        durationMs: 120,
+        ttftMs: 40,
+        inputTokens: 10,
+        outputTokens: 10,
+        totalTokens: 20,
+        tokPerSec: 83.3,
+      }),
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+    assert.equal(controls[0].kind, 'menu');
+    assert.equal(controls[0].label, 'Live Review');
+    assert.equal(controls[0].items.find((i) => i.id === 'toggle').label, 'Enable Live Review');
+    assert.equal(controls[0].items.find((i) => i.id === 'review-now').disabled, true);
+    assert.equal(panels[0].id, 'live-reviewer');
+    assert.equal(panels[0].badge, 'Off');
+
+    // Toggle on without model opens form; verify every field uses `initial` (not `defaultValue`).
+    await fakePi.commands.get('live-review-toggle').handler('', ctx);
+    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length >= 5);
+    for (const f of formFieldsSeen) {
+      assert.equal('defaultValue' in f, false, `form field ${f.id} must use initial, not defaultValue`);
+    }
+    const enabledCtrl = controls[controls.length - 1];
+    assert.equal(enabledCtrl.kind, 'menu');
+    assert.equal(enabledCtrl.label, 'Live Review: On');
+    assert.equal(enabledCtrl.items.find((i) => i.id === 'toggle').label, 'Pause Live Review');
+
+    // First edit + turn_end triggers auto-send Critical (steer since not idle).
+    // Since auto-send already injected the Critical into chat, no duplicate card is emitted.
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'a.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(fakePi.sentMessages[0].opts.deliverAs, 'steer');
+    assert.equal(cards.length, 0);
+    const latestPanel = panels[panels.length - 1];
+    assert.equal(latestPanel.attention, 'error');
+    assert.equal(latestPanel.badge, '1 crit');
+    const critCtrl = controls[controls.length - 1];
+    assert.equal(critCtrl.label, 'Live Review (1 crit)');
+    assert.equal(critCtrl.items.find((i) => i.id === 'send-critical')?.command, 'live-review-send all-critical');
+
+    // Second edit + turn_end without human input hits consecutive cap (1) -> does NOT auto-send,
+    // and now surfaces the Critical chat card so the user can inspect or send manually!
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'a.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(panels[panels.length - 1].body.data.autoPausedByCap, true);
+    assert.equal(cards.length, 1);
+    assert.deepEqual(cards[0].actions[0].open, { panel: 'live-reviewer' });
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extension registers zero LLM tools, honors saved opt-out prefs, supports plain Pi CLI fallback, and injects findings via pi.sendMessage', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const livenessSym = Symbol.for('@agegr/pi-web/session-liveness/v1');
+  const savedRegistry = globalThis[livenessSym];
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-test-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  await fs.writeFile(cfgPath, JSON.stringify({
+    defaultEnabled: false,
+    autoSend: 'off',
+  }), 'utf8');
+
+  let livenessReleased = false;
+  let livenessActiveFn = null;
+  globalThis.pichamber = undefined;
+  globalThis[livenessSym] = {
+    version: 1,
+    register(entry) {
+      livenessActiveFn = entry.isActive;
+      return () => { livenessReleased = true; };
+    },
+  };
+
+  try {
+    const fakePi = createFakePi();
+    const notifications = [];
+    const statuses = [];
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder-1' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'coder-1' },
+          { provider: 'gpu-b', id: 'reviewer-2' },
+        ],
+      },
+      sessionManager: { getSessionId: () => 'sess-1', getSessionFile: () => 'sess-1.jsonl' },
+      isIdle: () => true,
+      ui: {
+        notify: (msg, type) => notifications.push({ msg, type }),
+        setStatus: (key, text) => statuses.push({ key, text }),
+        input: async () => 'gpu-b/reviewer-2',
+        select: async (_title, opts) => opts[opts.length - 1],
+      },
+    };
+
+    assert.equal(extractProvider('gpu-b/reviewer-2'), 'gpu-b');
+    assert.equal(suggestReviewerModel(ctx), 'gpu-b/reviewer-2');
+
+    let reviewCalls = 0;
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      collectDiff: async () => ({
+        diffText: 'diff --git a/app.js b/app.js\n+eval(userInput);',
+        diffHash: 'hash-1',
+        includedFiles: ['app.js'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 48,
+        totalRawBytes: 48,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async () => {
+        reviewCalls += 1;
+        return {
+          text: JSON.stringify({
+            summary: 'Dangerous eval detected.',
+            findings: [
+              { severity: 'critical', file: 'app.js', line: 1, title: 'Arbitrary code execution via eval', detail: 'eval runs user input', fix: 'Use JSON.parse' },
+            ],
+          }),
+          durationMs: 420,
+          ttftMs: 110,
+          inputTokens: 100,
+          outputTokens: 40,
+          totalTokens: 140,
+          tokPerSec: 95.2,
+        };
+      },
+    });
+
+    ext(fakePi);
+    assert.equal(fakePi.registeredTools.length, 0);
+
+    await fakePi.emit('session_start', {}, ctx);
+    assert.equal(typeof livenessActiveFn, 'function');
+    assert.equal(livenessActiveFn(), false);
+
+    // Saved defaultEnabled=false: edits + turn_end do NOT trigger reviewer.
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'app.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    assert.equal(reviewCalls, 0);
+
+    // Configure via /live-review + enable on (selects 'off' for human-in-the-loop).
+    await fakePi.commands.get('live-review').handler('on', ctx);
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'app.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(reviewCalls, 1);
+    // Human-in-the-loop opt-out: NOT auto-sent, only notified in CLI!
+    assert.equal(fakePi.sentMessages.length, 0);
+    assert.ok(notifications.some((n) => n.msg.includes('1 Critical')));
+    assert.ok(statuses.some((s) => s.text && s.text.includes('1 crit')));
+
+    // Human clicks/runs send all-critical while idle -> omits deliverAs so Pi starts a turn immediately!
+    await fakePi.commands.get('live-review-send').handler('all-critical', ctx);
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.equal(fakePi.sentMessages[0].msg.customType, 'pi-live-reviewer');
+    assert.match(fakePi.sentMessages[0].msg.content, /Arbitrary code execution via eval/);
+    assert.equal(fakePi.sentMessages[0].opts.triggerTurn, true);
+    assert.equal('deliverAs' in fakePi.sentMessages[0].opts, false);
+    assert.equal(fakePi.sentMessages[0].opts.deliverAs, undefined);
+
+    // Format helper sanity check.
+    assert.match(formatFindingsForCoder([{ severity: 'critical', file: 'a.js', line: 5, title: 'T', detail: 'D', fix: 'F' }]), /a\.js:5/);
+
+    // Clean shutdown releases liveness and clears CLI status.
+    await fakePi.emit('session_shutdown', {}, ctx);
+    assert.equal(livenessReleased, true);
+    assert.equal(statuses[statuses.length - 1].text, undefined);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    globalThis[livenessSym] = savedRegistry;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('fresh dual-provider session defaults to auto-enabled + autoSend critical_only, skips Q&A turns, hops provider on model_select, and respects manual pause', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-auto-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const controls = [];
+  const panels = [];
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async (_ctx, ctrl) => { controls.push(ctrl); },
+    panel: async (_ctx, panel) => { panels.push(panel); },
+  };
+
+  try {
+    const fakePi = createFakePi();
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'provider-a', id: 'coder-30b' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'provider-a', id: 'coder-30b' },
+          { provider: 'provider-b', id: 'reviewer-35b' },
+        ],
+      },
+      sessionManager: { getSessionId: () => 'sess-auto', getSessionFile: () => 'sess-auto.jsonl' },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    const modelsUsed = [];
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      collectDiff: async () => ({
+        diffText: 'diff --git a/ssrf.mjs b/ssrf.mjs\n+fetch(userUrl);',
+        diffHash: 'ssrf-hash-1',
+        includedFiles: ['ssrf.mjs'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 48,
+        totalRawBytes: 48,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async ({ reviewerModel }) => {
+        modelsUsed.push(reviewerModel);
+        return {
+          text: JSON.stringify({
+            summary: 'SSRF vulnerability detected.',
+            findings: [
+              { severity: 'critical', file: 'ssrf.mjs', line: 1, title: 'Unvalidated fetch SSRF', detail: 'Fetches arbitrary URL', fix: 'Validate host and block private IPs' },
+            ],
+          }),
+          durationMs: 80,
+          ttftMs: 25,
+          inputTokens: 40,
+          outputTokens: 30,
+          totalTokens: 70,
+          tokPerSec: 120,
+        };
+      },
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+
+    // Zero config: auto-enabled on separate provider with autonomous Critical delivery!
+    assert.equal(controls[0].label, 'Live Review: On');
+    assert.equal(panels[0].badge, 'On');
+    assert.equal(panels[0].body.data.reviewerModel, 'provider-b/reviewer-35b');
+    assert.equal(panels[0].body.data.autoSend, 'critical_only');
+
+    // Non-mutating Q&A turn incurs zero review calls.
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(modelsUsed.length, 0);
+
+    // Mutating turn automatically triggers shadow review and auto-sends Critical while idle!
+    await fakePi.emit('tool_result', { toolName: 'write', isError: false, input: { path: 'ssrf.mjs' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(modelsUsed, ['provider-b/reviewer-35b']);
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.deepEqual(fakePi.sentMessages[0].opts, { triggerTurn: true });
+
+    // Switching coder onto provider-b seamlessly hops the auto-picked reviewer to provider-a!
+    ctx.model = { provider: 'provider-b', id: 'reviewer-35b' };
+    await fakePi.emit('model_select', {}, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(panels[panels.length - 1].body.data.reviewerModel, 'provider-a/coder-30b');
+    assert.equal(panels[panels.length - 1].body.data.sameProviderWarning, false);
+
+    // Manual pause sticks across subsequent model_select events!
+    await fakePi.commands.get('live-review-toggle').handler('', ctx);
+    assert.equal(controls[controls.length - 1].label, 'Live Review');
+    ctx.model = { provider: 'provider-a', id: 'coder-30b' };
+    await fakePi.emit('model_select', {}, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(panels[panels.length - 1].body.data.enabled, false);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('single-provider fresh session stays paused, and legacy saved configs preserve explicit autoSend=off or defaultEnabled=false', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-prefs-'));
+  const panels = [];
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async (_ctx, panel) => { panels.push(panel); },
+  };
+
+  try {
+    // 1. Fresh single-provider machine -> never auto-picks same-provider model; stays paused.
+    const singleCfg = path.join(tmpDir, 'single.json');
+    const singlePi = createFakePi();
+    const singleCtx = {
+      cwd: tmpDir,
+      model: { provider: 'local', id: 'model-a' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'local', id: 'model-a' },
+          { provider: 'local', id: 'model-b' },
+        ],
+      },
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+    assert.equal(suggestReviewerModel(singleCtx, { requireDifferentProvider: true }), '');
+    assert.equal(suggestReviewerModel(singleCtx, { requireDifferentProvider: false }), 'local/model-b');
+    createLiveReviewerExtension({ configPath: singleCfg })(singlePi);
+    await singlePi.emit('session_start', {}, singleCtx);
+    assert.equal(panels[panels.length - 1].body.data.enabled, false);
+    assert.equal(panels[panels.length - 1].body.data.reviewerModel, '');
+    assert.equal(panels[panels.length - 1].body.data.autoSend, 'critical_only');
+
+    // 2. Legacy v1.0.x config with saved reviewerModel + autoSend='off' (no defaultEnabled)
+    //    -> auto-enables with saved reviewerModel AND strictly honors autoSend='off'.
+    const legacyCfg = path.join(tmpDir, 'legacy.json');
+    await fs.writeFile(legacyCfg, JSON.stringify({
+      reviewerModel: 'gpu-b/saved-rev',
+      autoSend: 'off',
+    }), 'utf8');
+    const legacyPi = createFakePi();
+    createLiveReviewerExtension({ configPath: legacyCfg })(legacyPi);
+    await legacyPi.emit('session_start', {}, singleCtx);
+    assert.equal(panels[panels.length - 1].body.data.enabled, true);
+    assert.equal(panels[panels.length - 1].body.data.reviewerModel, 'gpu-b/saved-rev');
+    assert.equal(panels[panels.length - 1].body.data.autoSend, 'off');
+
+    // 3. Explicit defaultEnabled=false with saved reviewerModel (no autoSend)
+    //    -> stays paused AND defaults autoSend='critical_only'.
+    const optOutCfg = path.join(tmpDir, 'optout.json');
+    await fs.writeFile(optOutCfg, JSON.stringify({
+      reviewerModel: 'gpu-b/saved-rev',
+      defaultEnabled: false,
+    }), 'utf8');
+    const optOutPi = createFakePi();
+    createLiveReviewerExtension({ configPath: optOutCfg })(optOutPi);
+    await optOutPi.emit('session_start', {}, singleCtx);
+    assert.equal(panels[panels.length - 1].body.data.enabled, false);
+    assert.equal(panels[panels.length - 1].body.data.reviewerModel, 'gpu-b/saved-rev');
+    assert.equal(panels[panels.length - 1].body.data.autoSend, 'critical_only');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sendFindingsToCoder omits deliverAs when idle and uses followUp/steer only while streaming', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-idle-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async () => {},
+    form: async () => ({
+      enabled: 'true',
+      reviewerModel: 'gpu-b/reviewer-2',
+      triggerMode: 'turn_end',
+      debounceSec: '6',
+      toolMode: 'diff_only',
+      autoSend: 'critical_only',
+    }),
+  };
+
+  try {
+    const fakePi = createFakePi();
+    let idleFlag = true;
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder-1' },
+      sessionManager: { getSessionId: () => 'sess-idle', getSessionFile: () => 'sess-idle.jsonl' },
+      isIdle: () => idleFlag,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    let seq = 0;
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      autoSteerCooldownMs: 0,
+      maxConsecutiveAutoSteers: 5,
+      collectDiff: async () => ({
+        diffText: `diff --git a/x.js b/x.js\n+const v = ${++seq};`,
+        diffHash: `idle-dh-${seq}`,
+        includedFiles: ['x.js'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 32,
+        totalRawBytes: 32,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async () => ({
+        text: JSON.stringify({
+          summary: 'Critical issue',
+          findings: [
+            { severity: 'critical', file: 'x.js', line: 1, title: `Idle Crit #${seq}`, detail: 'Bug', fix: 'Fix' },
+          ],
+        }),
+        durationMs: 50,
+        ttftMs: 20,
+        inputTokens: 10,
+        outputTokens: 10,
+        totalTokens: 20,
+        tokPerSec: 100,
+      }),
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+    await fakePi.commands.get('live-review-config').handler('', ctx);
+
+    // 1. Auto-send Critical while idle -> triggerTurn: true, NO deliverAs (never 'nextTurn').
+    idleFlag = true;
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.deepEqual(fakePi.sentMessages[0].opts, { triggerTurn: true });
+
+    // 2. Manual "Send to coder" while idle -> triggerTurn: true, NO deliverAs.
+    await fakePi.commands.get('live-review-send').handler('all-critical', ctx);
+    assert.equal(fakePi.sentMessages.length, 2);
+    assert.deepEqual(fakePi.sentMessages[1].opts, { triggerTurn: true });
+
+    // 3. Manual "Send to coder" while streaming -> deliverAs: 'followUp'.
+    idleFlag = false;
+    await fakePi.commands.get('live-review-send').handler('all-critical', ctx);
+    assert.equal(fakePi.sentMessages.length, 3);
+    assert.deepEqual(fakePi.sentMessages[2].opts, { triggerTurn: true, deliverAs: 'followUp' });
+
+    // 4. Auto-send Critical while streaming -> deliverAs: 'steer'.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fakePi.sentMessages.length, 4);
+    assert.deepEqual(fakePi.sentMessages[3].opts, { triggerTurn: true, deliverAs: 'steer' });
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Critical-only chat card opens Live Reviewer panel, updates in place on send/clear, and preserves warnings on dismiss all-critical', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-card-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const controls = [];
+  const panels = [];
+  const cards = [];
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async (_ctx, ctrl) => { controls.push(ctrl); },
+    panel: async (_ctx, panel) => { panels.push(panel); },
+    card: async (_ctx, card) => { cards.push(card); },
+    form: async () => ({
+      enabled: 'true',
+      reviewerModel: 'gpu-b/reviewer-2',
+      triggerMode: 'turn_end',
+      debounceSec: '6',
+      toolMode: 'diff_only',
+      autoSend: 'off',
+    }),
+  };
+
+  try {
+    const fakePi = createFakePi();
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder-1' },
+      sessionManager: { getSessionId: () => 'sess-card', getSessionFile: () => 'sess-card.jsonl' },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    const responses = [
+      // Run 1: Warning only -> must emit ZERO chat cards.
+      {
+        summary: 'Only a minor warning.',
+        findings: [{ severity: 'warning', file: 'a.js', line: 3, title: 'Unused temp var', detail: 'Unused', fix: 'Remove' }],
+      },
+      // Run 2: Critical + Warning -> emits Critical chat card with Open Live Reviewer + Send + Dismiss Critical.
+      {
+        summary: 'Found path traversal bug.',
+        findings: [
+          { severity: 'critical', file: 'export.js', line: 12, title: 'Path traversal in output path', detail: 'Unsanitized ../', fix: 'Resolve inside base dir' },
+          { severity: 'warning', file: 'export.js', line: 40, title: 'Missing error log', detail: 'Swallowed catch', fix: 'Log error' },
+        ],
+      },
+      // Run 3: Clean follow-up -> updates existing Critical card in place to cleared.
+      {
+        summary: 'All clean after fix.',
+        findings: [],
+      },
+      // Run 4: Later new Critical incident -> allocates a NEW card ID at bottom of chat.
+      {
+        summary: 'New command injection.',
+        findings: [
+          { severity: 'critical', file: 'shell.js', line: 7, title: 'Command injection', detail: 'Unsanitized arg', fix: 'Use execFile' },
+          { severity: 'warning', file: 'shell.js', line: 19, title: 'Timeout missing', detail: 'No timeout', fix: 'Add timeout' },
+        ],
+      },
+    ];
+    let runIdx = 0;
+    let fakeNow = 1_700_000_000_000;
+
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      now: () => {
+        fakeNow += 1000;
+        return fakeNow;
+      },
+      collectDiff: async () => ({
+        diffText: `diff --git a/f.js b/f.js\n+const step = ${runIdx};`,
+        diffHash: `card-dh-${runIdx}`,
+        includedFiles: ['f.js'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 32,
+        totalRawBytes: 32,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async () => {
+        const next = responses[runIdx++];
+        return {
+          text: JSON.stringify(next),
+          durationMs: 60,
+          ttftMs: 20,
+          inputTokens: 10,
+          outputTokens: 15,
+          totalTokens: 25,
+          tokPerSec: 120,
+        };
+      },
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+    await fakePi.commands.get('live-review-config').handler('', ctx);
+
+    // Run 1: Warning only -> no chat card, composer menu reflects warning count cleanly.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cards.length, 0);
+    assert.equal(controls[controls.length - 1].label, 'Live Review (1 warn)');
+    assert.equal(controls[controls.length - 1].items.some((i) => i.id === 'send-critical'), false);
+
+    // Run 2: Critical + Warning -> 1 Critical chat card emitted with valid PiChamber v1 schema.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cards.length, 1);
+    const firstCard = cards[0];
+    assert.match(firstCard.id, /^[a-z0-9][a-z0-9._-]{0,63}$/);
+    assert.match(firstCard.title, /1 Critical finding/);
+    assert.equal(firstCard.component, 'list');
+    assert.equal(firstCard.props.items.length, 1);
+    assert.equal(firstCard.props.items[0].tone, 'error');
+    assert.deepEqual(firstCard.actions[0], { label: 'Open Live Reviewer', open: { panel: 'live-reviewer' }, icon: 'eye' });
+    assert.equal(firstCard.actions[1].command, 'live-review-send');
+    assert.equal(firstCard.actions[1].args, 'all-critical');
+    assert.equal(firstCard.actions[2].command, 'live-review-dismiss');
+    assert.equal(firstCard.actions[2].args, 'all-critical');
+
+    // Every emitted composer control conforms to PiChamber API v1 constraints.
+    for (const ctrl of controls) {
+      assert.equal(ctrl.kind, 'menu');
+      assert.ok(ctrl.label.length <= 40);
+      assert.ok(Array.isArray(ctrl.items) && ctrl.items.length >= 1 && ctrl.items.length <= 12);
+      for (const item of ctrl.items) {
+        if (item.separator) continue;
+        assert.match(item.id, /^[a-z0-9][a-z0-9-]{0,39}$/);
+        assert.ok(item.label.length <= 40);
+      }
+    }
+
+    // Sending Critical updates the SAME card ID in place to "sent to coder".
+    await fakePi.commands.get('live-review-send').handler('all-critical', ctx);
+    assert.equal(cards.length, 2);
+    assert.equal(cards[1].id, firstCard.id);
+    assert.match(cards[1].title, /sent to coder/);
+    assert.equal(cards[1].actions.length, 1);
+    assert.deepEqual(cards[1].actions[0].open, { panel: 'live-reviewer' });
+
+    // Run 3: Clean review updates the SAME card ID in place to cleared.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cards.length, 3);
+    assert.equal(cards[2].id, firstCard.id);
+    assert.match(cards[2].title, /cleared/);
+
+    // Run 4: Later Critical incident allocates a brand-new card ID.
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cards.length, 4);
+    const secondCard = cards[3];
+    assert.notEqual(secondCard.id, firstCard.id);
+
+    // Dismissing only Critical clears the Critical card while preserving the Warning finding!
+    await fakePi.commands.get('live-review-dismiss').handler('all-critical', ctx);
+    assert.equal(cards.length, 5);
+    assert.equal(cards[4].id, secondCard.id);
+    assert.match(cards[4].title, /cleared/);
+    assert.equal(panels[panels.length - 1].badge, '1 warn');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('language best-practice rules default ON for C#, Rust, TypeScript/JS, PowerShell, Python, Go, inject only for matching diff files, and persist checkbox opt-outs', async () => {
+  // Pure detection + prompt injection checks.
+  assert.deepEqual(DEFAULT_LANGUAGE_RULES, {
+    csharp: true,
+    rust: true,
+    typescript: true,
+    powershell: true,
+    python: true,
+    go: true,
+  });
+  assert.equal(formatEnabledLanguageSummary(DEFAULT_LANGUAGE_RULES, { short: true }), 'C#, Rust, TS/JS, PowerShell, Python, Go');
+
+  const csRs = detectMatchingLanguagePacks({ files: ['src/Worker.cs', 'crates/core/src/lib.rs', 'README.md'] });
+  assert.deepEqual(csRs.map((p) => p.id), ['csharp', 'rust']);
+
+  const pyGo = detectMatchingLanguagePacks({ files: ['api/server.py', 'cmd/daemon/main.go'] });
+  assert.deepEqual(pyGo.map((p) => p.id), ['python', 'go']);
+
+  const psOnly = detectMatchingLanguagePacks({ files: ['scripts/Deploy.ps1'], languageRules: { powershell: true } });
+  assert.deepEqual(psOnly.map((p) => p.id), ['powershell']);
+
+  // Disabled language produces zero guidance even when files match.
+  const disabledPs = detectMatchingLanguagePacks({
+    files: ['scripts/Deploy.ps1'],
+    languageRules: { csharp: true, rust: true, typescript: true, powershell: false, python: true, go: true },
+  });
+  assert.deepEqual(disabledPs, []);
+
+  // Unrelated files (e.g. docs/config) add ZERO extra language lines to the review prompt.
+  const mdPrompt = buildReviewPrompt({ diffText: '+hello docs', includedFiles: ['README.md', 'config.yaml'] });
+  assert.doesNotMatch(mdPrompt, /Language-specific best-practice checks/);
+
+  // Matching C# + PowerShell diff injects ONLY C# and PowerShell checklists (not Rust/TS/Python/Go).
+  const mixedPrompt = buildReviewPrompt({
+    diffText: 'diff --git a/App.cs b/App.cs\n+async void Run() {}',
+    includedFiles: ['App.cs', 'Deploy.ps1'],
+  });
+  assert.match(mixedPrompt, /\[C# \/ \.NET\]/);
+  assert.match(mixedPrompt, /\[PowerShell\]/);
+  assert.doesNotMatch(mixedPrompt, /\[Rust\]/);
+  assert.doesNotMatch(mixedPrompt, /\[TypeScript \/ JS\]/);
+  assert.doesNotMatch(mixedPrompt, /\[Python\]/);
+  assert.doesNotMatch(mixedPrompt, /\[Go\]/);
+
+  // Inline CLI rule parsing supports aliases and rejects invalid values.
+  const parsedCli = parseLanguageRuleArgs('c#=off ps1=off py=off golang=on rust=on', DEFAULT_LANGUAGE_RULES);
+  assert.equal(parsedCli.error, undefined);
+  assert.deepEqual(parsedCli.updated, { csharp: false, rust: true, typescript: true, powershell: false, python: false, go: true });
+  assert.ok(parseLanguageRuleArgs('unknown=off', DEFAULT_LANGUAGE_RULES).error);
+
+  // Full extension flow: Review rules form, persistence across restart without freezing auto-picked model, and prompt gating.
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-rules-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const controls = [];
+  const panels = [];
+  let rulesFormFields = null;
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async (_ctx, ctrl) => { controls.push(ctrl); },
+    panel: async (_ctx, panel) => { panels.push(panel); },
+    form: async (_ctx, title, fields) => {
+      assert.match(title, /Language Rules/);
+      rulesFormFields = fields;
+      // Uncheck C# and PowerShell, keep Rust, TS/JS, Python, Go checked.
+      return { csharp: 'false', rust: 'true', typescript: 'true', powershell: 'false', python: 'true', go: 'true' };
+    },
+  };
+
+  try {
+    const promptsSeen = [];
+    const fakePi = createFakePi();
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'provider-a', id: 'coder' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'provider-a', id: 'coder' },
+          { provider: 'provider-b', id: 'reviewer' },
+        ],
+      },
+      sessionManager: { getSessionId: () => 'sess-rules', getSessionFile: () => 'sess-rules.jsonl' },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      collectDiff: async () => ({
+        diffText: 'diff --git a/Program.cs b/Program.cs\n+var x = 1;\ndiff --git a/src/lib.rs b/src/lib.rs\n+pub fn f() {}',
+        diffHash: 'rules-dh-1',
+        includedFiles: ['Program.cs', 'src/lib.rs'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 80,
+        totalRawBytes: 80,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async ({ prompt }) => {
+        promptsSeen.push(prompt);
+        return {
+          text: JSON.stringify({ summary: 'Clean.', findings: [] }),
+          durationMs: 40,
+          ttftMs: 15,
+          inputTokens: 30,
+          outputTokens: 10,
+          totalTokens: 40,
+          tokPerSec: 100,
+        };
+      },
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+    assert.ok(controls[0].items.some((i) => i.id === 'rules' && i.command === 'live-review-rules'));
+
+    // Open Review rules dialog via /live-review-rules -> all 6 checkboxes default to 'true'.
+    await fakePi.commands.get('live-review-rules').handler('', ctx);
+    assert.equal(rulesFormFields.length, LANGUAGE_RULE_PACKS.length);
+    for (const f of rulesFormFields) {
+      assert.equal(f.type, 'checkbox');
+      assert.equal(f.initial, 'true');
+      assert.equal('defaultValue' in f, false);
+    }
+
+    // Persisted config saved unchecked C#/PowerShell WITHOUT freezing the auto-picked reviewerModel!
+    const savedOnDisk = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    assert.equal(savedOnDisk.reviewerModel, '');
+    assert.deepEqual(savedOnDisk.languageRules, { csharp: false, rust: true, typescript: true, powershell: false, python: true, go: true });
+
+    // Review runs against C# + Rust diff -> prompt contains ONLY Rust (C# was unchecked!).
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(promptsSeen.length, 1);
+    assert.match(promptsSeen[0], /\[Rust\]/);
+    assert.doesNotMatch(promptsSeen[0], /\[C# \/ \.NET\]/);
+    assert.doesNotMatch(promptsSeen[0], /Project-specific review rules/);
+    assert.equal(panels[panels.length - 1].body.data.hasProjectRules, false);
+    assert.deepEqual(panels[panels.length - 1].body.data.lastMatchedLanguages, ['Rust']);
+    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go');
+
+    // Optional repo-local .pi/live-reviewer-rules.md is auto-loaded and capped cleanly when present!
+    await fs.mkdir(path.join(tmpDir, '.pi'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, '.pi', 'live-reviewer-rules.md'),
+      '- Never introduce third-party CDNs or cloud AI endpoints.\n',
+      'utf8',
+    );
+    await fakePi.commands.get('live-review-now').handler('', ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(promptsSeen.length, 2);
+    assert.match(promptsSeen[1], /Project-specific review rules \(\.pi\/live-reviewer-rules\.md\)/);
+    assert.match(promptsSeen[1], /Never introduce third-party CDNs/);
+    assert.equal(panels[panels.length - 1].body.data.hasProjectRules, true);
+
+    // Restarting a fresh session restores the saved opt-outs while keeping dynamic auto-pick!
+    const fakePi2 = createFakePi();
+    createLiveReviewerExtension({ configPath: cfgPath })(fakePi2);
+    await fakePi2.emit('session_start', {}, ctx);
+    assert.equal(panels[panels.length - 1].body.data.rulesSummary, 'Rust, TS/JS, Python, Go');
+    assert.equal(panels[panels.length - 1].body.data.reviewerModel, 'provider-b/reviewer');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

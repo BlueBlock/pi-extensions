@@ -1,0 +1,394 @@
+/**
+ * Pure diff collection, filtering, untracked-file synthesis, and byte capping
+ * helpers for pi-live-reviewer.
+ */
+
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_MAX_DIFF_BYTES = 64 * 1024;
+export const DEFAULT_MAX_FILE_BYTES = 16 * 1024;
+export const DEFAULT_MAX_UNTRACKED_FILES = 12;
+
+const SKIPPED_DIFF_BASENAMES = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'cargo.lock',
+  'composer.lock',
+  'gemfile.lock',
+  'poetry.lock',
+  'uv.lock',
+]);
+
+const SKIPPED_DIFF_EXTENSIONS = new Set([
+  '.min.js',
+  '.min.css',
+  '.map',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.wasm',
+]);
+
+export function normalizeRepoPath(rawPath, cwd = '') {
+  const value = String(rawPath || '').trim();
+  if (!value) return '';
+  let rel = value;
+  if (cwd && path.isAbsolute(value)) {
+    const computed = path.relative(cwd, value);
+    if (computed && !computed.startsWith('..') && !path.isAbsolute(computed)) {
+      rel = computed;
+    }
+  }
+  return rel.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+export function isNoisyDiffPath(repoPath) {
+  const norm = normalizeRepoPath(repoPath).toLowerCase();
+  if (!norm) return false;
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  if (SKIPPED_DIFF_BASENAMES.has(base)) return true;
+  for (const ext of SKIPPED_DIFF_EXTENSIONS) {
+    if (base.endsWith(ext)) return true;
+  }
+  return false;
+}
+
+export function hashText(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * Parse `git status --porcelain=v1 -z` output into tracked-dirty and untracked paths.
+ */
+export function parsePorcelainZ(stdout) {
+  const entries = String(stdout || '').split('\0');
+  const modified = [];
+  const untracked = [];
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const rec = entries[i];
+    if (!rec || rec.length < 4) continue;
+    const xy = rec.slice(0, 2);
+    const filePath = rec.slice(3);
+    if (xy === '??') {
+      untracked.push(normalizeRepoPath(filePath));
+    } else {
+      modified.push(normalizeRepoPath(filePath));
+      // Rename/copy records in -z emit a second NUL-terminated original path.
+      if (xy.includes('R') || xy.includes('C')) {
+        i += 1;
+      }
+    }
+  }
+  return { modified, untracked };
+}
+
+/**
+ * Split a unified `git diff` into per-file sections so lockfiles/minified files
+ * can be skipped cleanly and each file can be bounded independently.
+ */
+export function splitUnifiedDiffByFile(diffText) {
+  const raw = String(diffText || '');
+  if (!raw.trim()) return [];
+  const sections = [];
+  const lines = raw.split(/\r?\n/);
+  let current = null;
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      if (current) sections.push(current);
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      const filePath = normalizeRepoPath(match ? match[2] : line.slice('diff --git '.length));
+      current = { file: filePath, lines: [line] };
+    } else if (current) {
+      current.lines.push(line);
+    } else if (line.trim()) {
+      current = { file: '(diff)', lines: [line] };
+    }
+  }
+  if (current) sections.push(current);
+
+  return sections.map((s) => ({
+    file: s.file,
+    text: s.lines.join('\n'),
+  }));
+}
+
+/**
+ * Synthesize a unified-diff section for a new untracked text file.
+ */
+export function synthesizeNewFileDiff(repoPath, content, maxBytes = DEFAULT_MAX_FILE_BYTES) {
+  const norm = normalizeRepoPath(repoPath);
+  const raw = String(content ?? '');
+  if (raw.includes('\0')) {
+    return `diff --git a/${norm} b/${norm}\nnew file (binary omitted)`;
+  }
+  let body = raw;
+  let truncated = false;
+  if (Buffer.byteLength(body, 'utf8') > maxBytes) {
+    body = sliceUtf8Bytes(body, maxBytes);
+    truncated = true;
+  }
+  const lines = body.split(/\r?\n/);
+  const out = [
+    `diff --git a/${norm} b/${norm}`,
+    'new file',
+    '--- /dev/null',
+    `+++ b/${norm}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+    ...lines.map((l) => `+${l}`),
+  ];
+  if (truncated) {
+    out.push(`+... [new file truncated at ${maxBytes} bytes]`);
+  }
+  return out.join('\n');
+}
+
+export function sliceUtf8Bytes(text, maxBytes) {
+  const str = String(text ?? '');
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  const buf = Buffer.from(str, 'utf8');
+  let end = Math.min(buf.length, maxBytes);
+  // Walk back to avoid splitting a multi-byte UTF-8 sequence.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/**
+ * Build a strictly bounded diff payload suitable for a local LLM code reviewer.
+ * Filters noisy lockfiles/binaries into a skipped list, bounds per-file sections,
+ * and caps the combined UTF-8 payload at `maxBytes`.
+ */
+export function capDiffForReview({
+  unifiedDiff = '',
+  extraSections = [],
+  focusFiles = [],
+  maxBytes = DEFAULT_MAX_DIFF_BYTES,
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+} = {}) {
+  const focusSet = new Set(focusFiles.map((f) => normalizeRepoPath(f)).filter(Boolean));
+  const rawSections = [
+    ...splitUnifiedDiffByFile(unifiedDiff),
+    ...extraSections.map((s) => ({
+      file: normalizeRepoPath(s.file),
+      text: String(s.text || ''),
+    })),
+  ];
+
+  // Prioritize files touched in the current session/turn first.
+  const ordered = [...rawSections].sort((a, b) => {
+    const aFocus = focusSet.has(a.file) ? 0 : 1;
+    const bFocus = focusSet.has(b.file) ? 0 : 1;
+    return aFocus - bFocus;
+  });
+
+  const includedFiles = [];
+  const skippedFiles = [];
+  const keptChunks = [];
+  let totalRawBytes = 0;
+  let usedBytes = 0;
+  let truncated = false;
+
+  for (const sec of ordered) {
+    const secBytes = Buffer.byteLength(sec.text, 'utf8');
+    totalRawBytes += secBytes;
+
+    if (isNoisyDiffPath(sec.file)) {
+      skippedFiles.push(`${sec.file} (skipped lock/minified/binary)`);
+      continue;
+    }
+
+    let chunk = sec.text;
+    if (secBytes > maxFileBytes) {
+      chunk = `${sliceUtf8Bytes(chunk, maxFileBytes)}\n... [${sec.file} truncated at ${maxFileBytes} bytes]`;
+      truncated = true;
+    }
+
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+    const separatorBytes = keptChunks.length > 0 ? 2 : 0;
+    if (usedBytes + separatorBytes + chunkBytes > maxBytes) {
+      const remaining = maxBytes - usedBytes - separatorBytes - 80;
+      if (remaining > 256) {
+        keptChunks.push(`${sliceUtf8Bytes(chunk, remaining)}\n... [diff budget reached]`);
+        includedFiles.push(sec.file);
+        usedBytes = maxBytes;
+      } else {
+        skippedFiles.push(`${sec.file} (omitted: diff budget reached)`);
+      }
+      truncated = true;
+      continue;
+    }
+
+    keptChunks.push(chunk);
+    includedFiles.push(sec.file);
+    usedBytes += separatorBytes + chunkBytes;
+  }
+
+  let text = keptChunks.join('\n\n').trim();
+  if (skippedFiles.length > 0) {
+    const shownSkipped = skippedFiles.slice(0, 30);
+    const extraCount = skippedFiles.length - shownSkipped.length;
+    const skippedList = shownSkipped.map((s) => `- ${s}`).join('\n')
+      + (extraCount > 0 ? `\n- … and ${extraCount} more omitted file(s)` : '');
+    text = `${text}${text ? '\n\n' : ''}# Omitted/Skipped Files\n${skippedList}`;
+  }
+  if (truncated) {
+    text = `${text}\n\n... [diff capped: ${Buffer.byteLength(text, 'utf8')} / ${totalRawBytes} bytes shown]`;
+  }
+
+  return {
+    diffText: text,
+    diffHash: text ? hashText(text) : '',
+    includedFiles,
+    skippedFiles,
+    truncated,
+    byteLength: Buffer.byteLength(text, 'utf8'),
+    totalRawBytes,
+  };
+}
+
+async function execGit(cwd, args, timeout = 8000) {
+  return execFileAsync('git', args, {
+    cwd,
+    timeout,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+    encoding: 'utf8',
+  });
+}
+
+/**
+ * Collect the bounded working-tree diff for a workspace directory.
+ * Prefers `git diff HEAD` (falling back to `git diff` on unborn branches) plus
+ * newly created untracked files, or falls back to reading touched files when
+ * outside a git repository.
+ */
+export async function collectWorkspaceDiff({
+  cwd,
+  touchedFiles = [],
+  maxBytes = DEFAULT_MAX_DIFF_BYTES,
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+} = {}) {
+  const workDir = cwd || process.cwd();
+  const focusFiles = [...new Set(touchedFiles.map((f) => normalizeRepoPath(f, workDir)).filter(Boolean))];
+
+  let isGitRepo = false;
+  let gitRoot = workDir;
+  let branch = '';
+  try {
+    const { stdout } = await execGit(workDir, ['rev-parse', '--show-toplevel']);
+    gitRoot = stdout.trim() || workDir;
+    isGitRepo = true;
+    try {
+      const br = await execGit(gitRoot, ['branch', '--show-current']);
+      branch = br.stdout.trim();
+    } catch {
+      branch = '';
+    }
+  } catch {
+    isGitRepo = false;
+  }
+
+  if (!isGitRepo) {
+    const extraSections = [];
+    for (const rel of focusFiles.slice(0, DEFAULT_MAX_UNTRACKED_FILES)) {
+      if (isNoisyDiffPath(rel)) continue;
+      try {
+        const abs = path.resolve(workDir, rel);
+        const content = await fs.readFile(abs, 'utf8');
+        extraSections.push({
+          file: rel,
+          text: synthesizeNewFileDiff(rel, content, maxFileBytes),
+        });
+      } catch {
+        // Ignore deleted or unreadable files.
+      }
+    }
+    const capped = capDiffForReview({
+      extraSections,
+      focusFiles,
+      maxBytes,
+      maxFileBytes,
+    });
+    return { ...capped, isGitRepo: false, branch: '', gitRoot: workDir };
+  }
+
+  let unifiedDiff = '';
+  try {
+    const { stdout } = await execGit(gitRoot, ['diff', 'HEAD', '--no-color', '--unified=3']);
+    unifiedDiff = stdout || '';
+  } catch {
+    // Unborn branch (no HEAD commit yet): combine unstaged + staged diffs.
+    try {
+      const [unstaged, staged] = await Promise.all([
+        execGit(gitRoot, ['diff', '--no-color', '--unified=3']).then((r) => r.stdout || '').catch(() => ''),
+        execGit(gitRoot, ['diff', '--cached', '--no-color', '--unified=3']).then((r) => r.stdout || '').catch(() => ''),
+      ]);
+      unifiedDiff = [staged, unstaged].filter(Boolean).join('\n');
+    } catch {
+      unifiedDiff = '';
+    }
+  }
+
+  // Synthesize diffs for newly created untracked files (prioritizing touched files).
+  const extraSections = [];
+  try {
+    const { stdout } = await execGit(gitRoot, ['status', '--porcelain=v1', '-z']);
+    const { untracked } = parsePorcelainZ(stdout);
+    const focusSet = new Set(focusFiles);
+    const orderedUntracked = [...untracked].sort((a, b) => (focusSet.has(a) ? 0 : 1) - (focusSet.has(b) ? 0 : 1));
+    let added = 0;
+    for (const rel of orderedUntracked) {
+      if (added >= DEFAULT_MAX_UNTRACKED_FILES) break;
+      if (isNoisyDiffPath(rel)) continue;
+      try {
+        const abs = path.resolve(gitRoot, rel);
+        const stat = await fs.stat(abs);
+        if (!stat.isFile() || stat.size > 512 * 1024) continue;
+        const buf = await fs.readFile(abs);
+        if (buf.includes(0)) continue; // skip binary
+        extraSections.push({
+          file: rel,
+          text: synthesizeNewFileDiff(rel, buf.toString('utf8'), maxFileBytes),
+        });
+        added += 1;
+      } catch {
+        // Ignore unreadable/transient files.
+      }
+    }
+  } catch {
+    // Non-fatal if status fails.
+  }
+
+  const capped = capDiffForReview({
+    unifiedDiff,
+    extraSections,
+    focusFiles,
+    maxBytes,
+    maxFileBytes,
+  });
+  return { ...capped, isGitRepo: true, branch, gitRoot };
+}

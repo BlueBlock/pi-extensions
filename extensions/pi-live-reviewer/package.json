@@ -1,0 +1,24 @@
+{
+  "name": "pi-live-reviewer",
+  "version": "1.0.5",
+  "license": "MIT",
+  "type": "module",
+  "description": "Async over-the-shoulder shadow code reviewer on a second model/GPU for PiChamber and Pi CLI. Zero default prompt overhead, auto-enabled with autonomous Critical self-improvement and toggleable C#/Rust/TypeScript/PowerShell/Python/Go best-practice checklists.",
+  "keywords": [
+    "pi-package",
+    "pichamber"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-live-reviewer"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "pi-context-budget",
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Estimated context-window breakdown, threshold warning, and async custom-instruction compaction helper for PiChamber and Pi CLI.",
+  "keywords": [
+    "pi-package",
+    "pichamber"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-context-budget"
+  }
+}

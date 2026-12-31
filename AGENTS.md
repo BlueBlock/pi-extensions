@@ -1,0 +1,23 @@
+# AGENTS.md — Architecture Map (`pi-extensions`)
+
+Zero-dependency ESM monorepo of Pi coding agent / PiChamber (`pichamber.apiVersion: 1`) extensions.
+
+## Layout
+
+- `package.json` — Root Pi package manifest declaring all 6 extension entrypoints under `pi.extensions`.
+- `scripts/test.mjs` — Cross-platform syntax check, manifest check, offline-panel CDN check, and `node --test` runner (`npm test`).
+- `extensions/empty-assistant-guard/` — Zero-token `context` / `turn_end` guard stripping empty assistant turns and aborting loops after 2 consecutive empties.
+- `extensions/pi-context-budget/` — Context-window breakdown (`char/4`), rail panel, composer pill, and async `/compact` helper.
+- `extensions/pi-decision-capture/` — Structured ADR, Deferred/Won't-Do, and `AGENTS.md` rule capture form, chat card, and `.pi/decisions` writer.
+- `extensions/pi-live-reviewer/` — Async shadow code reviewer on a second model/GPU (`lib/diff.js`, `lib/languages.js`, `lib/queue.js`, `lib/reviewer.js`, `lib/spawn.js`, `lib/panel-html.js`).
+- `extensions/pi-model-compare/` — Side-by-side prompt A/B panel for 2–4 models (`lib/compare.js`, `lib/spawn.js`, `lib/panel-html.js`).
+- `extensions/pi-worktree-bakeoff/` — Isolated detached git worktree two-model coding bakeoff (`lib/bakeoff.js`, `lib/worktree.js`, `lib/spawn.js`, `lib/panel-html.js`).
+
+## Engineering Invariants
+
+- Pure Node.js ESM (`node:*` built-ins only); zero npm runtime dependencies.
+- All PiChamber panel HTML stays strictly offline (zero `http://` / `https://` URLs) and well under PiChamber's 256 KB panel limit.
+- Every `pichamber.form` field uses `initial` (never `defaultValue`).
+- Child `pi` spawns use `lib/spawn.js` (`resolvePiSpawnSpec` + `spawnPiChild` + `killProcessTree`), supporting `ELECTRON_RUN_AS_NODE=1` on clean Windows hosts without system `node` on `PATH`.
+- Every extension works in both PiChamber and plain Pi CLI (`globalThis.pichamber === undefined`).
+- Run `npm test` before committing or opening a PR.

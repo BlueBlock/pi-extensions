@@ -1,0 +1,316 @@
+/**
+ * Pure bakeoff scheduling, provider comparison, JSONL tool/metric stream
+ * parsing, diff capping, and CLI summary helpers for pi-worktree-bakeoff.
+ */
+
+export const MAX_TOOL_STEPS = 25;
+export const MAX_SUMMARY_CHARS = 6_000;
+export const MAX_DIFF_BYTES_PER_SLOT = 24 * 1024;
+export const ERROR_CAP = 2_000;
+
+export function extractProvider(modelSpec) {
+  const s = String(modelSpec || '').trim();
+  const idx = s.indexOf('/');
+  return idx > 0 ? s.slice(0, idx).toLowerCase() : '';
+}
+
+/**
+ * Decide parallel vs. sequential execution.
+ * - `parallel` / `sequential`: honors explicit user override.
+ * - `auto` (default): parallel when the two models use distinct providers,
+ *   sequential when on the same provider (or unknown provider) to avoid
+ *   single-GPU VRAM / slot thrashing.
+ */
+export function resolveExecutionMode({ modelA, modelB, requested = 'auto' } = {}) {
+  const provA = extractProvider(modelA);
+  const provB = extractProvider(modelB);
+  const sameProvider = Boolean(!provA || !provB || provA === provB);
+
+  if (requested === 'parallel') {
+    return {
+      parallel: true,
+      sameProvider,
+      reason: sameProvider
+        ? 'Parallel (forced on same/unknown provider — watch GPU VRAM)'
+        : `Parallel (${provA} vs ${provB})`,
+    };
+  }
+  if (requested === 'sequential') {
+    return {
+      parallel: false,
+      sameProvider,
+      reason: 'Sequential (user selected)',
+    };
+  }
+
+  // Auto mode.
+  if (!sameProvider) {
+    return {
+      parallel: true,
+      sameProvider: false,
+      reason: `Parallel (auto: separate providers ${provA} vs ${provB})`,
+    };
+  }
+  return {
+    parallel: false,
+    sameProvider: true,
+    reason: provA
+      ? `Sequential (auto: both models use provider ${provA})`
+      : 'Sequential (auto: provider unspecified)',
+  };
+}
+
+export function slugifyTask(task, maxLen = 28) {
+  const slug = String(task || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLen)
+    .replace(/-+$/, '');
+  return slug || 'task';
+}
+
+export function createContenderState({ slot, model, worktreePath = '' }) {
+  return {
+    slot, // 'a' | 'b'
+    label: slot === 'a' ? 'Model A' : 'Model B',
+    model: String(model || ''),
+    provider: extractProvider(model),
+    status: 'waiting', // 'waiting' | 'working' | 'verifying' | 'done' | 'failed' | 'timeout' | 'cancelled'
+    worktreePath,
+    worktreeActive: Boolean(worktreePath),
+    currentTool: '',
+    toolCallCount: 0,
+    steps: [], // latest MAX_TOOL_STEPS tool calls
+    text: '',
+    error: '',
+    ttftMs: null,
+    totalMs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    tokPerSec: null,
+    verify: { status: 'skipped', exitCode: null, durationMs: 0, output: '' },
+    diff: {
+      hasChanges: false,
+      files: [],
+      insertions: 0,
+      deletions: 0,
+      text: '',
+      truncated: false,
+      byteLength: 0,
+    },
+  };
+}
+
+function summarizeToolCall(toolName, args) {
+  const name = String(toolName || 'tool');
+  if (!args || typeof args !== 'object') return name;
+  const pathArg = args.path || args.file_path || args.filePath || args.pattern || args.glob;
+  if (typeof pathArg === 'string' && pathArg.trim()) {
+    return `${name} ${pathArg.trim().slice(0, 80)}`;
+  }
+  const cmdArg = args.command || args.cmd || args.script;
+  if (typeof cmdArg === 'string' && cmdArg.trim()) {
+    const oneLine = cmdArg.replace(/\s+/g, ' ').trim().slice(0, 80);
+    return `${name} ${oneLine}`;
+  }
+  return name;
+}
+
+/**
+ * Accumulate a single `pi --mode json -p` stdout JSONL event into a contender's
+ * live state (streaming text, tool start/end activity, token usage, TTFT, errors).
+ */
+export function applyBakeoffJsonEvent(state, rawLine, elapsedMs = 0) {
+  const line = String(rawLine || '').trim();
+  if (!line) return state;
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return state;
+  }
+  if (!event || typeof event !== 'object') return state;
+
+  if (event.type === 'tool_execution_start') {
+    const summary = summarizeToolCall(event.toolName, event.args);
+    state.toolCallCount += 1;
+    state.currentTool = summary;
+    state.steps.push({
+      id: String(event.toolCallId || `t-${state.toolCallCount}`),
+      text: summary,
+      state: 'working',
+      durationMs: null,
+    });
+    if (state.steps.length > MAX_TOOL_STEPS) {
+      state.steps = state.steps.slice(-MAX_TOOL_STEPS);
+    }
+    return state;
+  }
+
+  if (event.type === 'tool_execution_end') {
+    const id = String(event.toolCallId || '');
+    const step = [...state.steps].reverse().find((s) => (id ? s.id === id : s.state === 'working'));
+    if (step) {
+      step.state = event.isError ? 'failed' : 'done';
+      if (typeof event.durationMs === 'number') {
+        step.durationMs = Math.round(event.durationMs);
+      }
+    }
+    const stillWorking = [...state.steps].reverse().find((s) => s.state === 'working');
+    state.currentTool = stillWorking ? stillWorking.text : '';
+    return state;
+  }
+
+  if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
+    const delta = String(event.assistantMessageEvent.delta || '');
+    if (delta) {
+      if (state.ttftMs === null) state.ttftMs = Math.max(0, Math.round(elapsedMs));
+      state.text += delta;
+      if (state.text.length > MAX_SUMMARY_CHARS * 2) {
+        state.text = state.text.slice(-MAX_SUMMARY_CHARS * 2);
+      }
+    }
+    return state;
+  }
+
+  if (event.type === 'message_end' && event.message?.role === 'assistant') {
+    const blocks = Array.isArray(event.message.content) ? event.message.content : [];
+    const joined = blocks
+      .filter((b) => b && b.type === 'text')
+      .map((b) => String(b.text || ''))
+      .join('');
+    if (joined) {
+      if (state.ttftMs === null) state.ttftMs = Math.max(0, Math.round(elapsedMs));
+      state.text = joined.slice(0, MAX_SUMMARY_CHARS);
+    }
+    if (event.message.usage && typeof event.message.usage === 'object') {
+      const u = event.message.usage;
+      // Full-tool runs execute multiple turns; accumulate across assistant messages.
+      state.inputTokens += Number(u.input || 0);
+      state.outputTokens += Number(u.output || 0);
+      const turnTotal = Number(u.totalTokens || 0) || (Number(u.input || 0) + Number(u.output || 0));
+      state.totalTokens += turnTotal;
+    }
+    if (event.message.errorMessage) {
+      state.error = String(event.message.errorMessage).slice(0, ERROR_CAP);
+    } else if (event.message.stopReason === 'error' || event.message.stopReason === 'aborted') {
+      state.error = state.error || `Contender stopped (${event.message.stopReason})`;
+    }
+    return state;
+  }
+
+  if (event.type === 'error' || event.type === 'session_error') {
+    const msg = event.message || event.error || 'Contender run failed';
+    state.error = (typeof msg === 'string' ? msg : JSON.stringify(msg)).slice(0, ERROR_CAP);
+  }
+
+  return state;
+}
+
+export function finalizeContenderMetrics(state, totalMs) {
+  state.totalMs = Math.max(0, Math.round(totalMs));
+  state.currentTool = '';
+  state.tokPerSec = state.outputTokens > 0 && state.totalMs > 0
+    ? Number((state.outputTokens / (state.totalMs / 1000)).toFixed(1))
+    : null;
+  if (state.text.length > MAX_SUMMARY_CHARS) {
+    state.text = `${state.text.slice(0, MAX_SUMMARY_CHARS)}\n… [truncated]`;
+  }
+  return state;
+}
+
+export function sliceUtf8Bytes(text, maxBytes) {
+  const str = String(text ?? '');
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  const buf = Buffer.from(str, 'utf8');
+  let end = Math.min(buf.length, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+export function capUnifiedDiff(diffText, maxBytes = MAX_DIFF_BYTES_PER_SLOT) {
+  const raw = String(diffText || '');
+  const totalBytes = Buffer.byteLength(raw, 'utf8');
+  if (totalBytes <= maxBytes) {
+    return { text: raw, truncated: false, byteLength: totalBytes };
+  }
+  const sliced = sliceUtf8Bytes(raw, Math.max(0, maxBytes - 80));
+  const text = `${sliced}\n\n... [diff truncated: ${Buffer.byteLength(sliced, 'utf8')} of ${totalBytes} bytes shown]`;
+  return { text, truncated: true, byteLength: Buffer.byteLength(text, 'utf8') };
+}
+
+/**
+ * Parse `git diff --numstat` output into `{ files, insertions, deletions }`.
+ */
+export function parseNumstat(stdout) {
+  const files = [];
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const ins = parts[0] === '-' ? 0 : Number(parts[0]) || 0;
+    const del = parts[1] === '-' ? 0 : Number(parts[1]) || 0;
+    const file = parts.slice(2).join('\t').trim();
+    if (!file) continue;
+    insertions += ins;
+    deletions += del;
+    files.push({ file, insertions: ins, deletions: del, binary: parts[0] === '-' });
+  }
+  return { files, insertions, deletions };
+}
+
+export function buildBakeoffPrompt(task, verifyCmd = '') {
+  const lines = [
+    'You are running inside an isolated temporary git worktree for a side-by-side coding bakeoff.',
+    'Complete the requested task cleanly, editing only files inside this workspace.',
+    'Do NOT run git push, do NOT switch branches, and do NOT modify files outside this worktree.',
+    '',
+    'Task:',
+    String(task || '').trim(),
+  ];
+  if (verifyCmd && String(verifyCmd).trim()) {
+    lines.push('', `Note: after you finish, the harness will automatically verify with: ${String(verifyCmd).trim()}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatCliBakeoffSummary(run) {
+  if (!run) return 'No active bakeoff run.';
+  const lines = [
+    `Worktree Bakeoff [${run.status}] — ${run.modeReason}`,
+    `Base: ${run.baseBranch || 'detached'} @ ${String(run.baseCommit || '').slice(0, 10)}`,
+    `Task: ${String(run.task || '').slice(0, 120)}${String(run.task || '').length > 120 ? '…' : ''}`,
+    '',
+  ];
+  for (const c of run.contenders || []) {
+    const metrics = [
+      c.status,
+      c.totalMs > 0 ? `${(c.totalMs / 1000).toFixed(2)}s` : '',
+      c.ttftMs !== null ? `TTFT ${c.ttftMs}ms` : '',
+      c.outputTokens > 0 ? `${c.outputTokens} tok` : '',
+      c.tokPerSec !== null ? `${c.tokPerSec} t/s` : '',
+      `${c.toolCallCount} tools`,
+      c.verify?.status && c.verify.status !== 'skipped' ? `verify=${c.verify.status}` : '',
+    ].filter(Boolean).join(' · ');
+    lines.push(`## ${c.label}: ${c.model} (${metrics})`);
+    if (c.error) {
+      lines.push(`Error: ${c.error}`);
+    } else if (c.diff?.hasChanges) {
+      lines.push(`Diff: ${c.diff.files.length} file(s), +${c.diff.insertions}/-${c.diff.deletions}`);
+    } else {
+      lines.push('Diff: no file changes');
+    }
+    lines.push('');
+  }
+  if (run.contenders?.some((c) => c.worktreeActive && c.diff?.hasChanges)) {
+    lines.push('Commands: /bakeoff-apply-branch a|b | /bakeoff-apply-patch a|b | /bakeoff-discard');
+  }
+  return lines.join('\n').trim();
+}

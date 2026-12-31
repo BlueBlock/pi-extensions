@@ -1,0 +1,32 @@
+# Security Policy
+
+## Supported Versions
+
+I maintain and ship fixes on the latest release on `main`.
+
+## Reporting a Vulnerability
+
+If you discover a security issue (such as command injection, path traversal, worktree escape, or unsafe prompt/HTML rendering), please report it privately via **GitHub Security Advisories** ("Report a vulnerability" under the Security tab of this repository) rather than opening a public issue.
+
+Please include:
+- Which extension and version is affected
+- Reproduction steps or a minimal proof of concept
+- Any suggested mitigation if you have one
+
+I will acknowledge reports promptly and coordinate a fix before public disclosure.
+
+## Security Design Principles
+
+- **Zero runtime npm dependencies:** Every extension uses Node.js built-in modules only.
+- **Zero telemetry / zero phone-home:** Extensions never send analytics, crash reports, or background update checks.
+- **100% offline UI assets:** All PiChamber panel HTML/CSS/JS is inlined with zero third-party CDNs or external network fetches.
+- **Process & filesystem boundaries:**
+  - `pi-live-reviewer` runs child reviewer processes read-only (`--no-tools` by default, or read-only `read,grep,find,ls`), strips noisy lockfiles/binaries, and kills full process trees on cancel/timeout.
+  - `pi-worktree-bakeoff` isolates contender runs in temporary detached git worktrees strictly scoped under `os.tmpdir()/pi-bakeoff` and refuses to remove any directory outside that prefix.
+
+## Ownership & Supply-Chain Stewardship
+
+- **Not for sale / no silent handoffs:** I will never quietly sell, monetize, or transfer ownership of this repository, its release tags, or its distribution channels.
+- **Public advance notice:** If I ever add another maintainer with commit or release access or transfer ownership, I will announce it publicly in a pinned GitHub issue and in release notes *before* granting access.
+- **Archive cleanly over unvetted handover:** If I step away without a vetted, publicly announced successor, I will archive this repository cleanly so anyone can inspect and fork it openly rather than handing control to an unknown third party.
+- **Verifiable releases & signed provenance:** Official releases and checks run in GitHub Actions CI, and my commits and release tags are cryptographically SSH-signed (`Verified` on GitHub). Consumers installing via `pi install` can pin to a specific commit SHA or signed tag for strict immutability.

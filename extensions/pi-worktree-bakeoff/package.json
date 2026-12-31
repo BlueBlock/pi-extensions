@@ -1,0 +1,24 @@
+{
+  "name": "pi-worktree-bakeoff",
+  "version": "1.0.1",
+  "license": "MIT",
+  "type": "module",
+  "description": "Parallel two-model full-tool coding bakeoff in isolated temporary git worktrees for PiChamber and Pi CLI. Includes live tool telemetry, test verification, capped side-by-side diffs, branch/patch winner apply, and guaranteed worktree cleanup.",
+  "keywords": [
+    "pi-package",
+    "pichamber"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-worktree-bakeoff"
+  }
+}
