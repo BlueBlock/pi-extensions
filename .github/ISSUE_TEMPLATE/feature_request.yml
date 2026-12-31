@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an enhancement or new capability
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: extension
+    attributes:
+      label: Extension
+      options:
+        - pi-live-reviewer
+        - pi-worktree-bakeoff
+        - pi-model-compare
+        - pi-context-budget
+        - empty-assistant-guard
+        - pi-decision-capture
+        - New extension idea
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow friction or gap would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include both PiChamber UI and plain Pi CLI expectations if relevant.
+    validations:
+      required: true

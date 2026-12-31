@@ -2,6 +2,16 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.1.1] - 2026-12-31
+
+### Fixes & Packaging
+
+- **`pi-context-budget` (`1.1.1`):**
+  - Added `icon: 'gauge'` to the `ctx-budget` composer `pichamber.control` registration (matching the `Context Budget` panel icon) so PiChamber's compact footer (`ControlPills`) shrinks it cleanly to a 24px gauge pill on narrow desktop/laptop viewports instead of clipping text or pushing trailing pills behind the send button / right rail.
+  - Added unit test coverage asserting the `ctx-budget` control payload includes `icon: 'gauge'` across both unknown-window (`Context`) and percentage (`% ctx`) states.
+- **Documentation & npm packaging:**
+  - Included per-extension `README.md` files for all 6 extensions, a recommended PiChamber Command Triggers guide, `publishConfig` / `files` metadata, and a GitHub Actions OIDC trusted-publishing workflow (`.github/workflows/publish-npm.yml`).
+
 ## [1.1.0] - 2026-12-31
 
 ### Feature Upgrades Across All Extensions

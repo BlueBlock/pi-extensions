@@ -281,6 +281,7 @@ export default function contextBudgetExtension(pi) {
           id: CONTROL_ID,
           kind: 'action',
           label,
+          icon: 'gauge',
           description: 'Refresh context budget breakdown',
           command: 'context',
         });
