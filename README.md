@@ -31,7 +31,7 @@ pi install git:github.com/BlueBlock/pi-extensions
 To pin a specific release tag or commit:
 
 ```bash
-pi install git:github.com/BlueBlock/pi-extensions@v1.0.0
+pi install git:github.com/BlueBlock/pi-extensions@v1.0.1
 ```
 
 ### Option 2: Install only specific extensions (selective `settings.json` filter)

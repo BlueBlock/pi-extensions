@@ -2,6 +2,12 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.0.1] - 2026-12-30
+
+- Fixed cross-platform executable basename parsing in `lib/spawn.js` across `pi-live-reviewer`, `pi-worktree-bakeoff`, and `pi-model-compare` so Windows paths normalize cleanly on POSIX hosts.
+- Fixed git worktree integration test line-ending determinism when `core.autocrlf=true` on Windows runners.
+- Upgraded GitHub Actions CI to Node 24 actions (`actions/checkout@v7.0.1`, `actions/setup-node@v7.2.0`), passing 4/4 across Ubuntu & Windows (Node 22 & 24).
+
 ## [1.0.0] - 2026-12-30
 
 Initial public release bundling 6 zero-dependency Pi / PiChamber extensions:
