@@ -13,7 +13,7 @@ const SAFE_VERSION_PATTERN = /^[0-9A-Za-z._+-]+$/;
 
 function pickNodeRuntime(execPath, versions) {
   const execStr = String(execPath || '').trim();
-  const base = path.basename(execStr).toLowerCase();
+  const base = execStr.replace(/\\/g, '/').split('/').pop().toLowerCase();
   if (base === 'node' || base === 'node.exe' || base === 'bun' || base === 'bun.exe') {
     return { command: execStr, envOverrides: {} };
   }

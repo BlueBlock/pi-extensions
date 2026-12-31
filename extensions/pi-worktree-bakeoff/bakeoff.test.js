@@ -61,6 +61,7 @@ async function initTempGitRepo() {
   await execGit(dir, ['config', 'user.name', 'Test User']);
   await execGit(dir, ['config', 'user.email', 'test@example.invalid']);
   await execGit(dir, ['config', 'commit.gpgsign', 'false']);
+  await execGit(dir, ['config', 'core.autocrlf', 'false']);
   await fs.writeFile(path.join(dir, 'app.js'), 'export const value = 1;\n', 'utf8');
   await execGit(dir, ['add', 'app.js']);
   await execGit(dir, ['commit', '-m', 'initial commit']);
