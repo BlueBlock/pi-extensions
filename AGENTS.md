@@ -21,3 +21,9 @@ Zero-dependency ESM monorepo of Pi coding agent / PiChamber (`pichamber.apiVersi
 - Child `pi` spawns use `lib/spawn.js` (`resolvePiSpawnSpec` + `spawnPiChild` + `killProcessTree`), supporting `ELECTRON_RUN_AS_NODE=1` on clean Windows hosts without system `node` on `PATH`.
 - Every extension works in both PiChamber and plain Pi CLI (`globalThis.pichamber === undefined`).
 - Run `npm test` before committing or opening a PR.
+
+## Release & npm Publishing
+
+- Publish strictly as the single root pack `@blueblock/pi-extensions` (do not publish sub-packages individually — PiChamber provides per-extension toggles under one package).
+- Official npm releases publish automatically via `.github/workflows/publish-npm.yml` (GitHub Actions OIDC Trusted Publishing with `--provenance`, `NPM_PUBLISH_ENABLED=true`, bypass-2FA tokens disallowed) whenever a GitHub Release matching `v<package.json version>` is published; never run manual `npm publish`.
+- Skip cutting a release for docs/metadata-only commits; let them roll into the next functional release.
