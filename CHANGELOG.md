@@ -2,6 +2,10 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.0.3] - 2026-12-30
+
+- Canonicalized `cwd`, `gitRoot`, and absolute `touchedFiles` via `fs.realpath` in `pi-live-reviewer/lib/diff.js` so focus-file prioritization works reliably across Windows 8.3 short paths (`RUNNER~1`) and POSIX/macOS symlinks (`/var` → `/private/var`).
+
 ## [1.0.2] - 2026-12-30
 
 - **`pi-live-reviewer` (1.0.6):**
