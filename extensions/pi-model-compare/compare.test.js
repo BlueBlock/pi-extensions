@@ -226,6 +226,7 @@ test('supports Blind A/B masking + reveal/pick winner, load into composer, judge
     };
 
     for (const fn of handlers.get('session_start') || []) await fn({}, ctx);
+    assert.equal(panels[0].icon, 'layout-column');
     await commands.get('compare').handler('', ctx);
 
     // Real model names MUST be masked while Blind A/B is unrevealed!

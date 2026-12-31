@@ -256,7 +256,7 @@ export function createModelCompareExtension({
       };
       if (initial || !panelMounted) {
         patch.title = 'Model Compare';
-        patch.icon = 'scales';
+        patch.icon = 'layout-column';
         patch.body = { html: COMPARE_PANEL_HTML, data };
         panelMounted = true;
       } else {

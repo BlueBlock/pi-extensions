@@ -284,12 +284,13 @@ test('computes Top 5 context hogs, KV cache hit efficiency, and combines quick c
   }
 });
 
-test('registers ctx-budget composer control with gauge icon for compact footer fit', async () => {
+test('registers ctx-budget composer control with brain icon and panel with pie-chart icon', async () => {
   const savedPiChamber = globalThis.pichamber;
+  const panels = [];
   const controls = [];
   globalThis.pichamber = {
     apiVersion: 1,
-    panel: async () => {},
+    panel: async (_ctx, panel) => { panels.push(panel); },
     control: async (_ctx, control) => { controls.push(control); },
   };
 
@@ -302,12 +303,14 @@ test('registers ctx-budget composer control with gauge icon for compact footer f
       ui: { notify: () => {} },
     };
     await pi.commands.get('context').handler('', ctxWithoutWindow);
+    assert.equal(panels.length, 1);
+    assert.equal(panels[0].icon, 'pie-chart');
     assert.equal(controls.length, 1);
     assert.deepEqual(controls[0], {
       id: 'ctx-budget',
       kind: 'action',
       label: 'Context',
-      icon: 'gauge',
+      icon: 'brain',
       description: 'Refresh context budget breakdown',
       command: 'context',
     });
@@ -326,7 +329,7 @@ test('registers ctx-budget composer control with gauge icon for compact footer f
     await pi.commands.get('context').handler('', ctxWithWindow);
     assert.equal(controls.length, 2);
     assert.equal(controls[1].id, 'ctx-budget');
-    assert.equal(controls[1].icon, 'gauge');
+    assert.equal(controls[1].icon, 'brain');
     assert.equal(controls[1].label, '31% ctx');
   } finally {
     globalThis.pichamber = savedPiChamber;

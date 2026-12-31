@@ -254,7 +254,7 @@ function buildPanelPayload(budget, compactState) {
   return {
     id: PANEL_ID,
     title: 'Context Budget',
-    icon: 'gauge',
+    icon: 'pie-chart',
     badge,
     attention: budget.overThreshold ? 'warning' : null,
     body: { blocks },
@@ -281,7 +281,7 @@ export default function contextBudgetExtension(pi) {
           id: CONTROL_ID,
           kind: 'action',
           label,
-          icon: 'gauge',
+          icon: 'brain',
           description: 'Refresh context budget breakdown',
           command: 'context',
         });

@@ -19,6 +19,104 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const CONTROL_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+// PiChamber's resolveExtensionControlIcon allowlist (packages/ui/src/plugins/icons.ts).
+// Unknown or omitted icons return null and disable compact icon-only footer pills.
+const ALLOWED_CONTROL_ICONS = new Set([
+  'artboard',
+  'robot-2',
+  'puzzle',
+  'lightbulb',
+  'shield-check',
+  'eye',
+  'brain',
+  'search',
+]);
+
+function stripJsComments(src) {
+  let out = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (quote) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractControlTopLevelBodies(src) {
+  const clean = stripJsComments(src);
+  const bodies = [];
+  const callRe = /\bpichamber\.control\s*\(\s*[^,]+,\s*\{/g;
+  let match;
+  while ((match = callRe.exec(clean)) !== null) {
+    const start = match.index + match[0].length - 1;
+    let depth = 0;
+    let quote = null;
+    let escaped = false;
+    let topLevel = '';
+    for (let i = start; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (quote) {
+        if (depth === 1) topLevel += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        if (depth === 1) topLevel += ch;
+        continue;
+      }
+      if (ch === '{') {
+        depth += 1;
+        continue;
+      }
+      if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          bodies.push(topLevel);
+          break;
+        }
+        continue;
+      }
+      if (depth === 1) topLevel += ch;
+    }
+  }
+  return bodies;
+}
+
 function walkFiles(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name === '.git') continue;
@@ -161,6 +259,16 @@ for (const file of nonTestJsFiles) {
       throw new Error(`Duplicate command "${cmd}" registered in ${rel} and ${seenCommands.get(cmd)}.`);
     }
     seenCommands.set(cmd, rel);
+  }
+
+  for (const objSrc of extractControlTopLevelBodies(src)) {
+    const iconMatch = /\bicon\s*:\s*['"]([^'"]+)['"]/.exec(objSrc);
+    if (!iconMatch) {
+      throw new Error(`pichamber.control() in ${rel} must specify an allowlisted icon (${[...ALLOWED_CONTROL_ICONS].join(', ')}) so narrow footers can compact cleanly.`);
+    }
+    if (!ALLOWED_CONTROL_ICONS.has(iconMatch[1])) {
+      throw new Error(`Unsupported pichamber.control() icon "${iconMatch[1]}" in ${rel} (must be one of: ${[...ALLOWED_CONTROL_ICONS].join(', ')}).`);
+    }
   }
 }
 

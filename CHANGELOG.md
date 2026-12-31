@@ -2,6 +2,18 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.1.2] - 2026-12-31
+
+### PiChamber Host Icon Contract Fixes
+
+- **`pi-context-budget` (`1.1.2`):**
+  - Updated `ctx-budget` composer `pichamber.control` icon from `'gauge'` (ignored by PiChamber's 8-icon `PLUGIN_ICONS` allowlist, leaving `iconOnly` disabled on narrow footers) to **`'brain'`** so narrow `1280×800` desktop/laptop footers reliably compact to an icon-only pill.
+  - Updated `Context Budget` rail panel icon from `'gauge'` (absent from PiChamber's `iconSpriteData`, silently falling back to `'puzzle'`) to **`'pie-chart'`**.
+- **`pi-model-compare` (`1.1.1`):**
+  - Updated `Model Compare` rail panel icon from `'scales'` (absent from PiChamber's `iconSpriteData`, silently falling back to `'puzzle'`) to **`'layout-column'`**.
+- **Contract checks (`scripts/test.mjs`):**
+  - Enforced PiChamber's 8-icon composer control allowlist (`artboard`, `robot-2`, `puzzle`, `lightbulb`, `shield-check`, `eye`, `brain`, `search`) across all `pichamber.control(...)` registrations so unsupported or omitted control icons fail CI immediately.
+
 ## [1.1.1] - 2026-12-31
 
 ### Fixes & Packaging
