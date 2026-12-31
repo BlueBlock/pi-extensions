@@ -109,7 +109,7 @@ test('isSafeBakeoffWorktreePath strictly contains deletions inside os.tmpdir()/p
   assert.equal(isSafeBakeoffWorktreePath(path.join(base, 'pi-bakeoff'), base), false);
   assert.equal(isSafeBakeoffWorktreePath(path.join(base, 'other-dir'), base), false);
   assert.equal(isSafeBakeoffWorktreePath(path.join(base, 'pi-bakeoff', '..', 'escape'), base), false);
-  assert.equal(isSafeBakeoffWorktreePath('C:\\source\\pichamber-extensions', base), false);
+  assert.equal(isSafeBakeoffWorktreePath('C:\\workspace\\my-project', base), false);
 });
 
 test('applyBakeoffJsonEvent tracks live tool steps, multi-turn token accumulation, TTFT, and error stopReason', () => {
@@ -274,7 +274,7 @@ test('resolvePiSpawnSpec reuses Electron executable with ELECTRON_RUN_AS_NODE=1 
   const pkgJson = path.join(winAgent, 'install', 'releases', '1.5.0', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json');
   const cliJs = path.resolve(path.dirname(pkgJson), 'dist/cli.js');
   const launcherJs = path.join(winAgent, 'bin', 'pi-launcher.js');
-  const electronExe = 'C:\\Program Files\\PiChamber Custom\\PiChamber Custom.exe';
+  const electronExe = 'C:\\Program Files\\PiChamber Desktop\\PiChamber Desktop.exe';
   const files = new Map([
     [curFile, '1.5.0\n'],
     [pkgJson, JSON.stringify({ bin: { pi: 'dist/cli.js' } })],

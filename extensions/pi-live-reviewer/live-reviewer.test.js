@@ -288,7 +288,7 @@ test('resolvePiSpawnSpec resolves Windows managed CLI without cmd.exe and falls 
 
   // Under packaged Electron on clean Windows (no system `node` on PATH), reuse
   // process.execPath with ELECTRON_RUN_AS_NODE=1 for both managed CLI and launcher.
-  const electronExe = 'C:\\Program Files\\PiChamber Custom\\PiChamber Custom.exe';
+  const electronExe = 'C:\\Program Files\\PiChamber Desktop\\PiChamber Desktop.exe';
   const electronCli = resolvePiSpawnSpec({
     platform: 'win32',
     env: { PI_CODING_AGENT_DIR: winAgent },
