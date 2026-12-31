@@ -2,18 +2,27 @@
 
 ## Supported Versions
 
-I maintain and ship fixes on the latest release on `main`.
+I maintain and ship fixes on `main` and the latest `v1.x` release tag.
+
+| Version | Supported |
+| --- | --- |
+| Latest `1.x` / `main` | Yes |
+| Older tags | No |
 
 ## Reporting a Vulnerability
 
-If you discover a security issue (such as command injection, path traversal, worktree escape, or unsafe prompt/HTML rendering), please report it privately via **GitHub Security Advisories** ("Report a vulnerability" under the Security tab of this repository) rather than opening a public issue.
+**Please do not report security vulnerabilities through public GitHub issues.**
+
+If you discover a security issue (such as command injection, path traversal, worktree escape, or unsafe prompt/HTML rendering), please report it privately via GitHub Security Advisories:
+
+- [Report a vulnerability](https://github.com/BlueBlock/pi-extensions/security/advisories/new)
 
 Please include:
 - Which extension and version is affected
 - Reproduction steps or a minimal proof of concept
 - Any suggested mitigation if you have one
 
-I will acknowledge reports promptly and coordinate a fix before public disclosure.
+You can expect an initial acknowledgement within 5 business days and coordinated updates before public disclosure.
 
 ## Security Design Principles
 
