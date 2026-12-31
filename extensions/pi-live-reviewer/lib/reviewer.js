@@ -355,7 +355,12 @@ export function formatCliStatus(state) {
   if (state.status === 'reviewing') return `Live Review: reviewing (${state.reviewerModel || 'unconfigured'})…`;
   if (state.status === 'error') return `Live Review: error (${String(state.lastError || '').slice(0, 60)})`;
   const counts = countBySeverity(state.findings);
-  if (counts.total === 0) return `Live Review: clean (${state.reviewerModel || 'on'})`;
+  if (counts.total === 0) {
+    if ((state.reviewCount || 0) > 0) {
+      return `Live Review: clean (${state.reviewerModel || 'on'})`;
+    }
+    return `Live Review: ready (${state.reviewerModel || 'on'})`;
+  }
   const parts = [];
   if (counts.critical > 0) parts.push(`${counts.critical} crit`);
   if (counts.warning > 0) parts.push(`${counts.warning} warn`);

@@ -336,6 +336,20 @@ export async function collectWorkspaceDiff({
     return { ...capped, isGitRepo: false, branch: '', gitRoot: workDir };
   }
 
+  // Normalize touched files relative to gitRoot so subdirectory cwds prioritize
+  // and match git-reported repo paths accurately.
+  const gitFocusFiles = [...new Set(
+    touchedFiles
+      .map((f) => {
+        const raw = String(f || '').trim();
+        if (!raw) return '';
+        const abs = path.isAbsolute(raw) ? raw : path.resolve(workDir, raw);
+        return normalizeRepoPath(abs, gitRoot);
+      })
+      .filter(Boolean),
+  )];
+  const focusSet = new Set(gitFocusFiles);
+
   let unifiedDiff = '';
   try {
     const { stdout } = await execGit(gitRoot, ['diff', 'HEAD', '--no-color', '--unified=3']);
@@ -353,40 +367,64 @@ export async function collectWorkspaceDiff({
     }
   }
 
-  // Synthesize diffs for newly created untracked files (prioritizing touched files).
+  const coveredFiles = new Set(splitUnifiedDiffByFile(unifiedDiff).map((s) => s.file));
   const extraSections = [];
+
+  const tryAddUntrackedFile = async (rel) => {
+    if (!rel || coveredFiles.has(rel) || isNoisyDiffPath(rel)) return false;
+    const abs = path.resolve(gitRoot, rel);
+    const relCheck = path.relative(gitRoot, abs);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) return false;
+    try {
+      const stat = await fs.stat(abs);
+      if (!stat.isFile() || stat.size > 512 * 1024) return false;
+      const buf = await fs.readFile(abs);
+      if (buf.includes(0)) return false; // skip binary
+      extraSections.push({
+        file: rel,
+        text: synthesizeNewFileDiff(rel, buf.toString('utf8'), maxFileBytes),
+      });
+      coveredFiles.add(rel);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Synthesize diffs for newly created untracked files (including files inside
+  // brand-new untracked subdirectories via `-uall`, while honoring .gitignore).
   try {
-    const { stdout } = await execGit(gitRoot, ['status', '--porcelain=v1', '-z']);
+    const { stdout } = await execGit(gitRoot, ['status', '--porcelain=v1', '-z', '-uall']);
     const { untracked } = parsePorcelainZ(stdout);
-    const focusSet = new Set(focusFiles);
     const orderedUntracked = [...untracked].sort((a, b) => (focusSet.has(a) ? 0 : 1) - (focusSet.has(b) ? 0 : 1));
-    let added = 0;
     for (const rel of orderedUntracked) {
-      if (added >= DEFAULT_MAX_UNTRACKED_FILES) break;
-      if (isNoisyDiffPath(rel)) continue;
-      try {
-        const abs = path.resolve(gitRoot, rel);
-        const stat = await fs.stat(abs);
-        if (!stat.isFile() || stat.size > 512 * 1024) continue;
-        const buf = await fs.readFile(abs);
-        if (buf.includes(0)) continue; // skip binary
-        extraSections.push({
-          file: rel,
-          text: synthesizeNewFileDiff(rel, buf.toString('utf8'), maxFileBytes),
-        });
-        added += 1;
-      } catch {
-        // Ignore unreadable/transient files.
-      }
+      if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) break;
+      await tryAddUntrackedFile(rel);
     }
   } catch {
-    // Non-fatal if status fails.
+    // Non-fatal if status fails; touched-file fallback below still runs.
+  }
+
+  // Safeguard: include any non-noisy, non-ignored untracked touched file still
+  // missing from unifiedDiff / extraSections (e.g., if git status failed).
+  for (const rel of gitFocusFiles) {
+    if (extraSections.length >= DEFAULT_MAX_UNTRACKED_FILES) break;
+    if (coveredFiles.has(rel) || isNoisyDiffPath(rel)) continue;
+    try {
+      const ignored = await execGit(gitRoot, ['check-ignore', '-q', '--', rel]).then(() => true).catch(() => false);
+      if (ignored) continue;
+      const tracked = await execGit(gitRoot, ['ls-files', '--error-unmatch', '--', rel]).then(() => true).catch(() => false);
+      if (tracked) continue;
+      await tryAddUntrackedFile(rel);
+    } catch {
+      // Ignore transient git check errors.
+    }
   }
 
   const capped = capDiffForReview({
     unifiedDiff,
     extraSections,
-    focusFiles,
+    focusFiles: gitFocusFiles,
     maxBytes,
     maxFileBytes,
   });

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 
 import {
   DEFAULT_MAX_DIFF_BYTES,
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_UNTRACKED_FILES,
   capDiffForReview,
+  collectWorkspaceDiff,
   isNoisyDiffPath,
   parsePorcelainZ,
   splitUnifiedDiffByFile,
@@ -28,6 +31,7 @@ import {
   applyPiJsonEvent,
   buildReviewPrompt,
   computeFindingFingerprint,
+  formatCliStatus,
   formatFindingsForCoder,
   parseReviewResponse,
 } from './lib/reviewer.js';
@@ -1244,4 +1248,78 @@ test('language best-practice rules default ON for C#, Rust, TypeScript/JS, Power
     globalThis.pichamber = savedPiChamber;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('collectWorkspaceDiff includes files inside brand-new untracked subdirectories while honoring .gitignore', async () => {
+  const execFileAsync = promisify(execFile);
+  const git = (cwd, args) => execFileAsync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-git-'));
+
+  try {
+    await git(repoDir, ['init', '-b', 'main']);
+    await git(repoDir, ['config', 'user.name', 'Test User']);
+    await git(repoDir, ['config', 'user.email', 'test@example.invalid']);
+    await git(repoDir, ['config', 'commit.gpgsign', 'false']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    await fs.writeFile(path.join(repoDir, '.gitignore'), 'ignored-dir/\n*.secret\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'README.md'), '# demo\n', 'utf8');
+    await git(repoDir, ['add', '.gitignore', 'README.md']);
+    await git(repoDir, ['commit', '-m', 'init']);
+
+    // Create brand-new nested untracked subdirectories (previously collapsed to `?? new-feature/` without -uall).
+    await fs.mkdir(path.join(repoDir, 'new-feature', 'nested'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, 'new-feature', 'storage.mjs'), 'export const run = (x) => eval(x);\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'new-feature', 'nested', 'helper.mjs'), 'export const ok = true;\n', 'utf8');
+
+    // Create ignored files that MUST stay excluded.
+    await fs.mkdir(path.join(repoDir, 'ignored-dir'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, 'ignored-dir', 'skip.mjs'), 'export const secret = 1;\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'new-feature', 'creds.secret'), 'TOKEN=nope\n', 'utf8');
+
+    const diff = await collectWorkspaceDiff({
+      cwd: repoDir,
+      touchedFiles: [
+        'new-feature/storage.mjs',
+        'ignored-dir/skip.mjs',
+        'README.md',
+      ],
+    });
+
+    assert.equal(diff.isGitRepo, true);
+    assert.ok(diff.diffHash.length === 16);
+    assert.equal(diff.includedFiles[0], 'new-feature/storage.mjs');
+    assert.ok(diff.includedFiles.includes('new-feature/nested/helper.mjs'));
+    assert.equal(diff.includedFiles.includes('ignored-dir/skip.mjs'), false);
+    assert.equal(diff.includedFiles.includes('new-feature/creds.secret'), false);
+    assert.equal(diff.includedFiles.includes('README.md'), false);
+    assert.match(diff.diffText, /eval\(x\)/);
+    assert.doesNotMatch(diff.diffText, /TOKEN=nope/);
+  } finally {
+    await fs.rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('formatCliStatus shows ready before any review completes and reserves clean for reviewCount > 0', () => {
+  assert.equal(
+    formatCliStatus({ enabled: false, status: 'idle', reviewerModel: 'provider-b/rev', reviewCount: 0, findings: [] }),
+    'Live Review: off',
+  );
+  assert.equal(
+    formatCliStatus({ enabled: true, status: 'idle', reviewerModel: 'provider-b/rev', reviewCount: 0, findings: [] }),
+    'Live Review: ready (provider-b/rev)',
+  );
+  assert.equal(
+    formatCliStatus({ enabled: true, status: 'idle', reviewerModel: 'provider-b/rev', reviewCount: 1, findings: [] }),
+    'Live Review: clean (provider-b/rev)',
+  );
+  assert.equal(
+    formatCliStatus({
+      enabled: true,
+      status: 'idle',
+      reviewerModel: 'provider-b/rev',
+      reviewCount: 1,
+      findings: [{ severity: 'critical', dismissed: false }],
+    }),
+    'Live Review: 1 crit',
+  );
 });

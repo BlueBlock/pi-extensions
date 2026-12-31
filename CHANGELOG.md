@@ -2,6 +2,13 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.0.2] - 2026-12-30
+
+- **`pi-live-reviewer` (1.0.6):**
+  - Fixed untracked subdirectory diff collection in `lib/diff.js` by passing `-uall` to `git status --porcelain=v1 -z` (with subdirectory `cwd` path normalization and a `.gitignore`-aware touched-file fallback), so files created inside brand-new untracked folders trigger automatic reviews immediately before `git add`.
+  - Fixed `formatCliStatus` in `lib/reviewer.js` to display `Live Review: ready (...)` when `reviewCount === 0`, reserving `clean` for completed reviews with zero active findings.
+  - Added real-git nested untracked subdirectory and status-text regression tests.
+
 ## [1.0.1] - 2026-12-30
 
 - Fixed cross-platform executable basename parsing in `lib/spawn.js` across `pi-live-reviewer`, `pi-worktree-bakeoff`, and `pi-model-compare` so Windows paths normalize cleanly on POSIX hosts.
