@@ -1,6 +1,7 @@
 # Pi Extensions
 
 [![CI](https://github.com/BlueBlock/pi-extensions/actions/workflows/ci.yml/badge.svg)](https://github.com/BlueBlock/pi-extensions/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/%40blueblock%2Fpi-extensions)](https://www.npmjs.com/package/@blueblock/pi-extensions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Zero-dependency extensions for the [Pi coding agent](https://github.com/earendil-works/pi) and PiChamber (`pichamber.apiVersion: 1`). Every extension works in both **PiChamber** (panels, composer controls, forms, and chat cards) and **plain Pi CLI**, uses pure Node.js ESM with zero runtime npm packages, and keeps all UI assets 100% offline with zero telemetry.
@@ -22,7 +23,23 @@ All 6 extensions together register **4 PiChamber rail panels**, fitting PiChambe
 
 ## Installation
 
-### Option 1: Install the full pack via Pi CLI
+### Option 1: Install from PiChamber Browse or npm (recommended)
+
+In **PiChamber**, open **Settings → Extensions & Plugins → Browse → Enhanced for PiChamber**, select **`@blueblock/pi-extensions`**, and click **Install**. Once installed, PiChamber lists all 6 extensions individually under **Pi extensions** with per-extension global and per-project On/Off toggles and 1-click updates.
+
+Via **Pi CLI**:
+
+```bash
+pi install npm:@blueblock/pi-extensions
+```
+
+To pin a specific version:
+
+```bash
+pi install npm:@blueblock/pi-extensions@1.1.2
+```
+
+### Option 2: Install directly from GitHub
 
 ```bash
 pi install git:github.com/BlueBlock/pi-extensions
@@ -34,15 +51,15 @@ To pin a specific release tag or commit:
 pi install git:github.com/BlueBlock/pi-extensions@v1.1.2
 ```
 
-### Option 2: Install only specific extensions (selective `settings.json` filter)
+### Option 3: Install only specific extensions (selective `settings.json` filter)
 
-If you only want `pi-live-reviewer` (or any subset), add a filtered package entry to `~/.pi/agent/settings.json`:
+If you only want `pi-live-reviewer` (or any subset) on the Pi CLI, add a filtered package entry to `~/.pi/agent/settings.json` (either `npm:@blueblock/pi-extensions` or `git:github.com/BlueBlock/pi-extensions`):
 
 ```json
 {
   "packages": [
     {
-      "source": "git:github.com/BlueBlock/pi-extensions",
+      "source": "npm:@blueblock/pi-extensions",
       "extensions": [
         "extensions/pi-live-reviewer/index.js"
       ]
@@ -51,7 +68,7 @@ If you only want `pi-live-reviewer` (or any subset), add a filtered package entr
 }
 ```
 
-### Option 3: Manual single-extension install
+### Option 4: Manual single-extension install
 
 Copy any single folder from `extensions/` (for example `extensions/pi-live-reviewer`) into `~/.pi/agent/extensions/`. Each subfolder ships its own standalone `package.json`, dedicated `README.md`, and zero external dependencies.
 

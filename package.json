@@ -25,11 +25,14 @@
     "pichamber",
     "code-review",
     "git-worktree",
+    "model-compare",
+    "context-budget",
+    "adr",
     "local-llm"
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/BlueBlock/pi-extensions.git"
+    "url": "git+https://github.com/BlueBlock/pi-extensions.git"
   },
   "homepage": "https://github.com/BlueBlock/pi-extensions#readme",
   "bugs": {
