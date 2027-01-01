@@ -3,6 +3,8 @@
  *
  * - Zero LLM tools, zero system-prompt hooks, zero rail panels (fits PiChamber's
  *   4-panel rail alongside the other extensions with zero overflow).
+ * - Default shell timeout injection (`tool_call` on `bash`/`powershell` when omitted:
+ *   90s normal / 240s slow builds) + timeout diagnostic rescue hint (`tool_result`).
  * - Edit-mismatch nearest-lines rescue (`tool_result` on `edit` errors).
  * - KV-cache-friendly noisy shell output compactor (`tool_result` on `bash`/`powershell`).
  * - Deterministic `agent_before_settle` verify gate (opt-in via `/coding-guard verify on`
@@ -12,10 +14,14 @@
 import {
   DEFAULT_COMPACT_THRESHOLD_CHARS,
   DEFAULT_MAX_VERIFY_RETRIES,
+  DEFAULT_SHELL_TIMEOUT_SEC,
   DEFAULT_VERIFY_TIMEOUT_SEC,
   buildEditRescueNote,
+  buildShellTimeoutRescueNote,
   compactShellOutput,
   formatVerifyFailureMessage,
+  parseShellTimeoutSetting,
+  resolveShellCommandTimeoutSec,
   resolveVerifyConfig,
   runVerifyShellCommand,
 } from './lib/guard.ts';
@@ -23,6 +29,7 @@ import type {
   BuildEditRescueOptions,
   EditToolInput,
   RunVerifyOptions,
+  ShellToolInput,
   VerifyConfig,
   VerifyRunResult,
 } from './lib/guard.ts';
@@ -39,6 +46,7 @@ export interface CodingGuardExtensionOptions {
   buildRescue?: (opts: BuildEditRescueOptions) => Promise<string>;
   compactThresholdChars?: number;
   defaultVerifyEnabled?: boolean;
+  defaultShellTimeoutSec?: number;
 }
 
 type VerifyStatus = 'idle' | 'passed' | 'failed';
@@ -46,6 +54,7 @@ type VerifyStatus = 'idle' | 'passed' | 'failed';
 interface CodingGuardState {
   editRescueEnabled: boolean;
   compactLogsEnabled: boolean;
+  shellTimeoutSec: number;
   verifyEnabled: boolean;
   verifyCommand: string;
   verifySource: string;
@@ -56,6 +65,8 @@ interface CodingGuardState {
   editRescuesApplied: number;
   logsCompacted: number;
   charsSaved: number;
+  shellTimeoutsInjected: number;
+  timeoutRescuesApplied: number;
   verifyRuns: number;
   verifyFailuresCaught: number;
   lastVerifyStatus: VerifyStatus;
@@ -63,6 +74,11 @@ interface CodingGuardState {
 
 interface InputEvent {
   source?: string;
+}
+
+interface ToolCallEvent {
+  toolName?: string;
+  input?: ShellToolInput;
 }
 
 interface ToolResultEvent {
@@ -102,13 +118,22 @@ export function createCodingGuardExtension({
   buildRescue = buildEditRescueNote,
   compactThresholdChars = DEFAULT_COMPACT_THRESHOLD_CHARS,
   defaultVerifyEnabled = undefined,
+  defaultShellTimeoutSec = undefined,
 }: CodingGuardExtensionOptions = {}): (pi: PiExtensionAPI) => void {
   return function codingGuardExtension(pi: PiExtensionAPI): void {
     if (process.env.PI_EXTENSION_CHILD === '1') return;
 
+    const resolveInitialShellTimeout = (): number => {
+      if (typeof defaultShellTimeoutSec === 'number') {
+        return parseShellTimeoutSetting(defaultShellTimeoutSec, DEFAULT_SHELL_TIMEOUT_SEC);
+      }
+      return parseShellTimeoutSetting(process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC, DEFAULT_SHELL_TIMEOUT_SEC);
+    };
+
     const state: CodingGuardState = {
       editRescueEnabled: true,
       compactLogsEnabled: true,
+      shellTimeoutSec: resolveInitialShellTimeout(),
       verifyEnabled: false,
       verifyCommand: '',
       verifySource: 'none',
@@ -119,6 +144,8 @@ export function createCodingGuardExtension({
       editRescuesApplied: 0,
       logsCompacted: 0,
       charsSaved: 0,
+      shellTimeoutsInjected: 0,
+      timeoutRescuesApplied: 0,
       verifyRuns: 0,
       verifyFailuresCaught: 0,
       lastVerifyStatus: 'idle',
@@ -197,8 +224,8 @@ export function createCodingGuardExtension({
           label,
           icon: 'shield-check',
           description: state.verifyEnabled && state.verifyCommand
-            ? `Verify gate ON (${state.verifyCommand}) · Edit rescue ${state.editRescueEnabled ? 'ON' : 'OFF'}`
-            : `Edit rescue ${state.editRescueEnabled ? 'ON' : 'OFF'} · Log compact ${state.compactLogsEnabled ? 'ON' : 'OFF'} · Verify gate OFF`,
+            ? `Verify gate ON (${state.verifyCommand}) · Shell timeout ${state.shellTimeoutSec > 0 ? `${state.shellTimeoutSec}s` : 'OFF'} · Edit rescue ${state.editRescueEnabled ? 'ON' : 'OFF'}`
+            : `Shell timeout ${state.shellTimeoutSec > 0 ? `${state.shellTimeoutSec}s` : 'OFF'} · Edit rescue ${state.editRescueEnabled ? 'ON' : 'OFF'} · Log compact ${state.compactLogsEnabled ? 'ON' : 'OFF'} · Verify gate OFF`,
           items: [
             {
               id: 'toggle-verify',
@@ -220,7 +247,7 @@ export function createCodingGuardExtension({
             {
               id: 'status',
               label: 'Show Guard Stats',
-              description: `Rescues: ${state.editRescuesApplied} · Compacted: ${state.logsCompacted}`,
+              description: `Rescues: ${state.editRescuesApplied} · Compacted: ${state.logsCompacted} · Timeouts: ${state.shellTimeoutsInjected}`,
               command: 'coding-guard',
             },
           ],
@@ -235,9 +262,12 @@ export function createCodingGuardExtension({
       state.editRescuesApplied = 0;
       state.logsCompacted = 0;
       state.charsSaved = 0;
+      state.shellTimeoutsInjected = 0;
+      state.timeoutRescuesApplied = 0;
       state.verifyRuns = 0;
       state.verifyFailuresCaught = 0;
       state.lastVerifyStatus = 'idle';
+      state.shellTimeoutSec = resolveInitialShellTimeout();
 
       const detected = await resolveVerify(ctx?.cwd || process.cwd());
       state.verifyCommand = detected.command || '';
@@ -275,6 +305,32 @@ export function createCodingGuardExtension({
       }
     });
 
+    pi.on('tool_call', (event: ToolCallEvent | undefined) => {
+      try {
+        if (!event || state.shellTimeoutSec <= 0) return undefined;
+        const toolName = String(event.toolName || '').toLowerCase();
+        if (!SHELL_TOOLS.has(toolName)) return undefined;
+        if (!event.input || typeof event.input !== 'object' || !Object.isExtensible(event.input)) {
+          return undefined;
+        }
+        // Preserve any explicit timeout already supplied by the model or user.
+        if (event.input.timeout !== undefined && event.input.timeout !== null) {
+          return undefined;
+        }
+        const injected = resolveShellCommandTimeoutSec({
+          command: event.input.command,
+          defaultTimeoutSec: state.shellTimeoutSec,
+        });
+        if (injected !== null) {
+          event.input.timeout = injected;
+          state.shellTimeoutsInjected += 1;
+        }
+      } catch {
+        // Never throw from tool_call (Pi treats tool_call exceptions as fail-safe blocks).
+      }
+      return undefined;
+    });
+
     pi.on('tool_result', async (event: ToolResultEvent | undefined, ctx: PiContext) => {
       activeCtx = ctx || activeCtx;
       if (!event) return undefined;
@@ -305,15 +361,34 @@ export function createCodingGuardExtension({
         }
       }
 
-      // 2. Noisy shell output compactor (preserves head, error lines, and tail).
-      if (state.compactLogsEnabled && SHELL_TOOLS.has(toolName) && Array.isArray(event.content)) {
+      // 2. Shell output compaction + timeout rescue hint.
+      if (SHELL_TOOLS.has(toolName) && Array.isArray(event.content)) {
         const firstText = getFirstTextBlock(event.content);
-        if (firstText.index >= 0 && firstText.text.length > compactThresholdChars) {
-          const res = compactShellOutput(firstText.text, { thresholdChars: compactThresholdChars });
-          if (res.compacted) {
-            state.logsCompacted += 1;
-            state.charsSaved += res.savedChars;
-            const nextContent = event.content.map((b, idx) => (idx === firstText.index ? { ...b, text: res.text } : b));
+        if (firstText.index >= 0) {
+          let nextText = firstText.text;
+          let modified = false;
+
+          if (state.compactLogsEnabled && nextText.length > compactThresholdChars) {
+            const res = compactShellOutput(nextText, { thresholdChars: compactThresholdChars });
+            if (res.compacted) {
+              state.logsCompacted += 1;
+              state.charsSaved += res.savedChars;
+              nextText = res.text;
+              modified = true;
+            }
+          }
+
+          if (event.isError) {
+            const timeoutNote = buildShellTimeoutRescueNote(nextText);
+            if (timeoutNote) {
+              state.timeoutRescuesApplied += 1;
+              nextText = `${nextText}${timeoutNote}`;
+              modified = true;
+            }
+          }
+
+          if (modified) {
+            const nextContent = event.content.map((b, idx) => (idx === firstText.index ? { ...b, text: nextText } : b));
             return { content: nextContent };
           }
         }
@@ -381,18 +456,36 @@ export function createCodingGuardExtension({
     });
 
     const formatStatus = (): string => [
-      `pi-coding-guard: editRescue=${state.editRescueEnabled ? 'ON' : 'OFF'} · compactLogs=${state.compactLogsEnabled ? 'ON' : 'OFF'} · verifyGate=${state.verifyEnabled ? 'ON' : 'OFF'}`,
+      `pi-coding-guard: editRescue=${state.editRescueEnabled ? 'ON' : 'OFF'} · compactLogs=${state.compactLogsEnabled ? 'ON' : 'OFF'} · shellTimeout=${state.shellTimeoutSec > 0 ? `${state.shellTimeoutSec}s` : 'OFF'} · verifyGate=${state.verifyEnabled ? 'ON' : 'OFF'}`,
       `Verify cmd (${state.verifySource}): ${state.verifyCommand || '(none)'} · last=${state.lastVerifyStatus}`,
-      `Session stats: editRescues=${state.editRescuesApplied} · logsCompacted=${state.logsCompacted} (${Math.round(state.charsSaved / 1024)} KB saved) · verifyRuns=${state.verifyRuns} (${state.verifyFailuresCaught} failures caught)`,
+      `Session stats: editRescues=${state.editRescuesApplied} · logsCompacted=${state.logsCompacted} (${Math.round(state.charsSaved / 1024)} KB saved) · timeoutsInjected=${state.shellTimeoutsInjected} (${state.timeoutRescuesApplied} timeout hints) · verifyRuns=${state.verifyRuns} (${state.verifyFailuresCaught} failures caught)`,
     ].join('\n');
 
     pi.registerCommand('coding-guard', {
-      description: 'Inspect or configure pi-coding-guard (/coding-guard [status|verify on|verify off|rescue on|rescue off|compact on|compact off|run])',
+      description: 'Inspect or configure pi-coding-guard (/coding-guard [status|verify on|verify off|rescue on|rescue off|compact on|compact off|timeout <sec|off|default>|run])',
       handler: async (args: string, ctx: PiContext) => {
         activeCtx = ctx || activeCtx;
         const parts = String(args || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
         const sub = parts[0] || 'status';
         const val = parts[1] || '';
+
+        if (sub === 'timeout') {
+          if (!val) {
+            activeCtx?.ui?.notify?.(formatStatus(), 'info');
+            return;
+          }
+          const isExplicitDisable = val === '0' || val === 'off' || val === 'false' || val === 'none' || val === 'disable' || val === 'disabled';
+          const isDefault = val === 'default' || val === 'auto';
+          const num = Number(val);
+          if (!isExplicitDisable && !isDefault && (!Number.isFinite(num) || num < 0)) {
+            activeCtx?.ui?.notify?.(`Invalid timeout "${val}". Use seconds (5-3600), "off", or "default".`, 'warning');
+            return;
+          }
+          state.shellTimeoutSec = parseShellTimeoutSetting(val, DEFAULT_SHELL_TIMEOUT_SEC);
+          await syncUi(activeCtx);
+          activeCtx?.ui?.notify?.(formatStatus(), 'info');
+          return;
+        }
 
         if (sub === 'verify') {
           if (val === 'on') {

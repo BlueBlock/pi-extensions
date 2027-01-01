@@ -6,9 +6,16 @@ import test from 'node:test';
 
 import { createCodingGuardExtension } from './index.ts';
 import {
+  DEFAULT_SHELL_TIMEOUT_SEC,
+  DEFAULT_SLOW_SHELL_TIMEOUT_SEC,
   buildEditRescueNote,
+  buildShellTimeoutRescueNote,
   compactShellOutput,
   findBestMatchingWindow,
+  isShellTimeoutError,
+  isSlowShellCommand,
+  parseShellTimeoutSetting,
+  resolveShellCommandTimeoutSec,
   resolveVerifyConfig,
   runVerifyShellCommand,
 } from './lib/guard.ts';
@@ -279,4 +286,130 @@ test('runVerifyShellCommand handles real execution, pre-aborted signals, and ses
   if (releaseVerify) releaseVerify();
   assert.equal(seenSignalAborted, true);
   assert.equal(settleRes, undefined);
+});
+
+test('shell timeout helpers classify normal vs slow commands, honor env/CLI overrides, and format timeout rescue hints', () => {
+  assert.equal(isSlowShellCommand('node --test'), false);
+  assert.equal(isSlowShellCommand('pytest -q'), false);
+  assert.equal(isSlowShellCommand('git commit -m "make sure tests pass"'), false, 'Plain English "make" must not trigger slow tier');
+  assert.equal(isSlowShellCommand('make -j8'), true);
+  assert.equal(isSlowShellCommand('cd build && make all'), true);
+  assert.equal(isSlowShellCommand('npm install'), true);
+  assert.equal(isSlowShellCommand('bun install --frozen-lockfile'), true);
+  assert.equal(isSlowShellCommand('dotnet publish -c Release'), true);
+  assert.equal(isSlowShellCommand('cargo build --release'), true);
+  assert.equal(isSlowShellCommand('docker build .'), true);
+  assert.equal(isSlowShellCommand('pip install -r requirements.txt'), true);
+
+  assert.equal(resolveShellCommandTimeoutSec({ command: 'node --test' }), DEFAULT_SHELL_TIMEOUT_SEC);
+  assert.equal(resolveShellCommandTimeoutSec({ command: 'npm ci && npm test' }), DEFAULT_SLOW_SHELL_TIMEOUT_SEC);
+  assert.equal(resolveShellCommandTimeoutSec({ command: 'node --test', defaultTimeoutSec: 0 }), null);
+  assert.equal(resolveShellCommandTimeoutSec({ command: 'npm install', defaultTimeoutSec: 300 }), 300);
+  assert.equal(resolveShellCommandTimeoutSec({ command: 'npm install', defaultTimeoutSec: 30 }), 80);
+
+  assert.equal(parseShellTimeoutSetting(undefined), DEFAULT_SHELL_TIMEOUT_SEC);
+  assert.equal(parseShellTimeoutSetting('0'), 0);
+  assert.equal(parseShellTimeoutSetting('off'), 0);
+  assert.equal(parseShellTimeoutSetting('120'), 120);
+  assert.equal(parseShellTimeoutSetting('2'), 5);
+  assert.equal(parseShellTimeoutSetting('9999'), 3600);
+  assert.equal(parseShellTimeoutSetting('default'), DEFAULT_SHELL_TIMEOUT_SEC);
+
+  assert.equal(isShellTimeoutError('some output\n\nCommand timed out after 90 seconds'), true);
+  assert.equal(isShellTimeoutError('Error: timeout:90'), true);
+  assert.equal(isShellTimeoutError('All 12 tests passed'), false);
+
+  const hint = buildShellTimeoutRescueNote('Command timed out after 90 seconds');
+  assert.match(hint, /pi-coding-guard timeout rescue/);
+  assert.match(hint, /AbortSignal/);
+  // Idempotent: never duplicates marker if already appended.
+  assert.equal(buildShellTimeoutRescueNote(`Command timed out after 90 seconds${hint}`), '');
+});
+
+test('tool_call injects default shell timeouts, preserves explicit model timeouts, respects env/command opt-out, and appends timeout rescue hint', async () => {
+  const savedEnv = process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC;
+  try {
+    delete process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC;
+
+    const fakePi = createFakePi();
+    const ext = createCodingGuardExtension({ compactThresholdChars: 400 });
+    ext(fakePi);
+
+    const notifications: string[] = [];
+    const ctx: PiContext = {
+      cwd: process.cwd(),
+      ui: { notify: (msg) => { notifications.push(msg); }, setStatus: () => {} },
+    };
+    await fakePi.emit('session_start', {}, ctx);
+
+    // 1. Default 90s for normal bash test command when timeout is omitted.
+    const normalInput: Record<string, unknown> = { command: 'node --test' };
+    await fakePi.emit('tool_call', { toolName: 'bash', input: normalInput }, ctx);
+    assert.equal(normalInput.timeout, 90);
+
+    // 2. Slow 240s tier for powershell build/install command when timeout is null.
+    const slowInput: Record<string, unknown> = { command: 'dotnet build -c Release', timeout: null };
+    await fakePi.emit('tool_call', { toolName: 'powershell', input: slowInput }, ctx);
+    assert.equal(slowInput.timeout, 240);
+
+    // 3. Explicit timeout supplied by model is preserved untouched.
+    const explicitInput: Record<string, unknown> = { command: 'node --test', timeout: 15 };
+    await fakePi.emit('tool_call', { toolName: 'bash', input: explicitInput }, ctx);
+    assert.equal(explicitInput.timeout, 15);
+
+    // 4. Non-shell tools and frozen inputs are safely ignored without throwing.
+    const readInput: Record<string, unknown> = { path: 'app.ts' };
+    await fakePi.emit('tool_call', { toolName: 'read', input: readInput }, ctx);
+    assert.equal('timeout' in readInput, false);
+    const frozenInput = Object.freeze({ command: 'node --test' });
+    await assert.doesNotReject(async () => {
+      await fakePi.emit('tool_call', { toolName: 'bash', input: frozenInput }, ctx);
+    });
+
+    // 5. /coding-guard timeout off disables injection; /coding-guard timeout 45 re-enables at 45s.
+    await fakePi.commands.get('coding-guard')?.handler('timeout off', ctx);
+    const disabledInput: Record<string, unknown> = { command: 'node --test' };
+    await fakePi.emit('tool_call', { toolName: 'bash', input: disabledInput }, ctx);
+    assert.equal(disabledInput.timeout, undefined);
+
+    await fakePi.commands.get('coding-guard')?.handler('timeout 45', ctx);
+    const customInput: Record<string, unknown> = { command: 'node --test' };
+    await fakePi.emit('tool_call', { toolName: 'bash', input: customInput }, ctx);
+    assert.equal(customInput.timeout, 45);
+
+    // 6. Timed-out bash tool_result gets rescue hint (even when combined with >threshold compaction).
+    const noisyTimedOut = [
+      ...Array.from({ length: 80 }, (_, i) => `test output line ${i} ${'z'.repeat(20)}`),
+      'Command timed out after 90 seconds',
+    ].join('\n');
+    const timeoutPatch = await fakePi.emit('tool_result', {
+      toolName: 'bash',
+      isError: true,
+      content: [{ type: 'text', text: noisyTimedOut }],
+    }, ctx) as ToolResultPatch | undefined;
+    const timeoutText = timeoutPatch?.content?.[0]?.text || '';
+    assert.match(timeoutText, /pi-coding-guard compacted/);
+    assert.match(timeoutText, /pi-coding-guard timeout rescue/);
+    assert.match(timeoutText, /AbortSignal/);
+
+    // 7. Non-error shell result mentioning "timed out" must NOT receive timeout rescue hint.
+    const passPatch = await fakePi.emit('tool_result', {
+      toolName: 'bash',
+      isError: false,
+      content: [{ type: 'text', text: '✔ handles Command timed out after 5 seconds cleanly' }],
+    }, ctx);
+    assert.equal(passPatch, undefined);
+
+    // 8. PI_CODING_GUARD_SHELL_TIMEOUT_SEC=0 disables timeout injection at session_start.
+    process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC = '0';
+    const envDisabledPi = createFakePi();
+    createCodingGuardExtension()(envDisabledPi);
+    await envDisabledPi.emit('session_start', {}, ctx);
+    const envInput: Record<string, unknown> = { command: 'node --test' };
+    await envDisabledPi.emit('tool_call', { toolName: 'bash', input: envInput }, ctx);
+    assert.equal(envInput.timeout, undefined);
+  } finally {
+    if (savedEnv === undefined) delete process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC;
+    else process.env.PI_CODING_GUARD_SHELL_TIMEOUT_SEC = savedEnv;
+  }
 });

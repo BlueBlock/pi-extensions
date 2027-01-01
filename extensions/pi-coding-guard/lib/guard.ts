@@ -13,11 +13,21 @@ import * as path from 'node:path';
 
 export const DEFAULT_COMPACT_THRESHOLD_CHARS = 10_000;
 export const DEFAULT_VERIFY_TIMEOUT_SEC = 90;
+export const DEFAULT_SHELL_TIMEOUT_SEC = 90;
+export const DEFAULT_SLOW_SHELL_TIMEOUT_SEC = 240;
+export const MIN_SHELL_TIMEOUT_SEC = 5;
+export const MAX_SHELL_TIMEOUT_SEC = 3600;
 export const DEFAULT_MAX_VERIFY_RETRIES = 2;
 export const MAX_RESCUE_FILE_BYTES = 512 * 1024;
 export const MAX_VERIFY_OUTPUT_CHARS = 3_500;
 
 const ERROR_LINE_RE = /\b(error|err!|fail(?:ed|ure)?|exception|panic|traceback|assertionerror|syntaxerror|typeerror|referenceerror|fatal|cannot find|not found|cs\d{4}|ca\d{4}|ts\d{4}|il\d{4})\b|^\s*(?:✖|✗|×|FAIL\b|ERR\b|E\s{2,})/i;
+
+const SLOW_SHELL_COMMAND_RE = /(?:^|[;&|\n]\s*)make(?:\s|$)|\b(?:(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i|update|upgrade|audit|build|run\s+build)|dotnet\s+(?:build|publish|restore|pack)|cargo\s+(?:build|install|clippy|doc|bench|package|publish)|(?:docker|podman)\s+(?:build|buildx|pull|push|compose\s+(?:build|up|pull))|(?:pip3?|uv\s+pip|uv\s+sync|poetry|conda|brew|apt(?:-get)?|winget|choco|scoop|pacman|dnf)\s+(?:install|upgrade|update|sync|build)|cmake|msbuild|ninja|gradlew?|mvnw?|bazel|xcodebuild|webpack|vite\s+build|next\s+build|tsc\s+(?:-b|--build)|go\s+build|rustc|gcc|g\+\+|clang(?:\+\+)?)\b/i;
+
+const SHELL_TIMEOUT_ERROR_RE = /\bcommand timed out after \d+(?:\.\d+)? seconds?\b|\btimed out after \d+(?:\.\d+)?\s*(?:s|sec|secs|seconds|ms)\b|(?:^|\n)\s*(?:Error:\s*)?(?:timeout:\d+|ETIMEDOUT)\b/i;
+
+const TIMEOUT_RESCUE_MARKER = '[pi-coding-guard timeout rescue]';
 
 export interface MatchingWindow {
   startLine: number;
@@ -86,6 +96,18 @@ export interface VerifyRunResult {
   timedOut: boolean;
   durationMs: number;
   output: string;
+}
+
+export interface ShellToolInput {
+  command?: unknown;
+  timeout?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ResolveShellTimeoutOptions {
+  command?: unknown;
+  defaultTimeoutSec?: number;
+  slowTimeoutSec?: number;
 }
 
 export interface FormatVerifyFailureOptions {
@@ -560,5 +582,90 @@ export function formatVerifyFailureMessage({
     '```text',
     output || '(no output captured)',
     '```',
+  ].join('\n');
+}
+
+/**
+ * Parse `PI_CODING_GUARD_SHELL_TIMEOUT_SEC` (or a CLI `/coding-guard timeout <val>` arg).
+ * Returns `0` when explicitly disabled (`0`, `off`, `false`, `none`), a clamped positive
+ * integer in `[MIN_SHELL_TIMEOUT_SEC, MAX_SHELL_TIMEOUT_SEC]`, or `fallbackSec` when unset/invalid.
+ */
+export function parseShellTimeoutSetting(
+  raw: unknown,
+  fallbackSec: number = DEFAULT_SHELL_TIMEOUT_SEC,
+): number {
+  const clean = String(raw ?? '').trim().toLowerCase();
+  if (!clean || clean === 'default' || clean === 'auto') {
+    return fallbackSec;
+  }
+  if (clean === '0' || clean === 'off' || clean === 'false' || clean === 'none' || clean === 'disable' || clean === 'disabled') {
+    return 0;
+  }
+  const num = Number(clean);
+  if (!Number.isFinite(num) || num < 0) {
+    return fallbackSec;
+  }
+  if (num === 0) return 0;
+  return Math.min(MAX_SHELL_TIMEOUT_SEC, Math.max(MIN_SHELL_TIMEOUT_SEC, Math.round(num)));
+}
+
+/**
+ * Detect known slow package-install, native-build, or container commands that
+ * legitimately require a higher default shell timeout tier.
+ */
+export function isSlowShellCommand(command: unknown): boolean {
+  const cmd = String(command ?? '').trim();
+  if (!cmd) return false;
+  return SLOW_SHELL_COMMAND_RE.test(cmd);
+}
+
+/**
+ * Compute the default timeout (in seconds) to inject into a `bash` / `powershell`
+ * `tool_call` when the model omitted `timeout`. Returns `null` when disabled (`<= 0`).
+ */
+export function resolveShellCommandTimeoutSec({
+  command = '',
+  defaultTimeoutSec = DEFAULT_SHELL_TIMEOUT_SEC,
+  slowTimeoutSec,
+}: ResolveShellTimeoutOptions = {}): number | null {
+  const base = Number(defaultTimeoutSec);
+  if (!Number.isFinite(base) || base <= 0) return null;
+  const clampedBase = Math.min(MAX_SHELL_TIMEOUT_SEC, Math.max(MIN_SHELL_TIMEOUT_SEC, Math.round(base)));
+
+  if (!isSlowShellCommand(command)) {
+    return clampedBase;
+  }
+
+  if (typeof slowTimeoutSec === 'number' && Number.isFinite(slowTimeoutSec) && slowTimeoutSec > 0) {
+    return Math.min(MAX_SHELL_TIMEOUT_SEC, Math.max(clampedBase, Math.round(slowTimeoutSec)));
+  }
+
+  const scaledSlow = clampedBase < DEFAULT_SHELL_TIMEOUT_SEC
+    ? Math.round(clampedBase * (DEFAULT_SLOW_SHELL_TIMEOUT_SEC / DEFAULT_SHELL_TIMEOUT_SEC))
+    : DEFAULT_SLOW_SHELL_TIMEOUT_SEC;
+  return Math.min(MAX_SHELL_TIMEOUT_SEC, Math.max(clampedBase, scaledSlow));
+}
+
+/**
+ * Detect whether a failed `bash` / `powershell` tool result text indicates a timeout.
+ */
+export function isShellTimeoutError(rawText: unknown): boolean {
+  const text = String(rawText ?? '');
+  if (!text) return false;
+  return SHELL_TIMEOUT_ERROR_RE.test(text);
+}
+
+/**
+ * Build a concise diagnostic hint appended to timed-out `bash`/`powershell` tool errors
+ * so local models inspect hangs/deadlocks instead of blindly re-running.
+ */
+export function buildShellTimeoutRescueNote(rawText: unknown): string {
+  const text = String(rawText ?? '');
+  if (!text || text.includes(TIMEOUT_RESCUE_MARKER)) return '';
+  if (!isShellTimeoutError(text)) return '';
+  return [
+    '',
+    `${TIMEOUT_RESCUE_MARKER}: Command timed out before exiting.`,
+    'Check for hung tests/loops, unclosed timers/handles/sockets, interactive prompts waiting on stdin, or AbortSignal pre-aborted listener races before re-running (or pass an explicit `timeout` in seconds if this command legitimately needs longer).',
   ].join('\n');
 }

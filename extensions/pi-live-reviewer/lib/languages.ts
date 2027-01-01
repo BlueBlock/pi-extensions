@@ -86,7 +86,7 @@ export const LANGUAGE_RULE_PACKS: readonly LanguageRulePack[] = Object.freeze([
     pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Security & trust boundaries: flag XSS (`innerHTML`/`dangerouslySetInnerHTML`), SSRF (unvalidated URLs, redirects, or private-IP DNS), SQL/command/tar-flag/path-traversal/symlink (`realpath`) injection, prototype pollution (`__proto__`/`constructor`), missing/fail-open auth or non-timing-safe token checks, unbounded request body reads (missing 413 size cap), and unvalidated external JSON cast via `as any`.',
-      'Async & lifecycle: flag floating/unhandled Promises, shared-state races across `await`, missing `AbortSignal`/timeout propagation (especially `stop()`/`close()` hanging on in-flight I/O or draining queued work instead of aborting), unbounded in-memory dedupe/idempotency caches or permanently poisoned failed keys, and leaked timers, listeners, streams, or child processes.',
+      'Async & lifecycle: flag floating/unhandled Promises, shared-state races across `await`, missing `AbortSignal`/timeout propagation (especially `stop()`/`close()` hanging on in-flight I/O or draining queued work instead of aborting), registering `signal.addEventListener("abort", ...)` without checking `if (signal?.aborted)` first (or deferring work via microtasks after `abort()` already fired, leaving promises permanently unsettled), unbounded in-memory dedupe/idempotency caches or permanently poisoned failed keys, and leaked timers, listeners, streams, or child processes.',
       'State & persistence invariants: flag stale closures or missing cleanup in UI effects/subscriptions, and input-normalization/encoding mismatches where a persisted write can break subsequent reads.',
     ]),
   }),

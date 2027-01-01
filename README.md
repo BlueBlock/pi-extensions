@@ -16,7 +16,7 @@ All 8 extensions together register **4 PiChamber rail panels**, fitting PiChambe
 | **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | **Compare real fixes without risking your repo** | Yes | Isolated git worktree bakeoff (two models, `--thinking`, or Config A/B) with dep-link bootstrap, verify runs, per-file diffs, Judge A vs B, and branch/patch apply (`/bakeoff`) |
 | **[`pi-model-compare`](extensions/pi-model-compare)** | **Benchmark 2–4 models fast (incl. Blind A/B)** | Yes | Side-by-side prompt comparison with TTFT / tok/s metrics, Blind A/B reveal, Judge summary, and direct `/model` switching (`/compare`) |
 | **[`pi-context-budget`](extensions/pi-context-budget)** | **Saves context & protects KV cache** | Yes | Live context breakdown, KV cache hit rate, Top 5 context hogs, threshold warning pill, and quick-preset `/compact` (`/context`, `/context-compact`) |
-| **[`pi-coding-guard`](extensions/pi-coding-guard)** | **Fixes edit drift, shrinks noisy logs, verifies builds** | No | Edit-mismatch nearest-lines rescue, noisy shell output compactor (>10 KB), and opt-in `agent_before_settle` verify gate (`/coding-guard`) |
+| **[`pi-coding-guard`](extensions/pi-coding-guard)** | **Prevents hung shells, fixes edit drift, shrinks logs, verifies builds** | No | Default shell timeouts (`90s`/`240s`) + timeout rescue hints, edit-mismatch nearest-lines rescue, noisy shell output compactor (>10 KB), and opt-in `agent_before_settle` verify gate (`/coding-guard`) |
 | **[`pi-skill-adapter`](extensions/pi-skill-adapter)** | **Cuts baseline prompt tokens & fixes foreign skills** | No | Audits token bloat, non-Pi tools, and frontmatter across 10+ harnesses and converts skills into clean Pi-native `SKILL.md` files (`/audit-skills`, `/adapt-skill`) |
 | **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | **Stops local-LLM spin loops & wasted turns** | No | Automatically strips empty/stray-token assistant turns (protecting KV cache) and aborts after 2 consecutive empties (`/empty-guard`) |
 | **[`pi-decision-capture`](extensions/pi-decision-capture)** | **Turns session decisions into ADRs & repo rules** | No | Auto-numbered ADRs (`0001-*.md`), Deferred/Won't-Do logs, and 1-click `AGENTS.md` rule append with reload persistence (`/capture`) |
@@ -47,7 +47,7 @@ pi install npm:@blueblock/pi-extensions
 To pin a specific version:
 
 ```bash
-pi install npm:@blueblock/pi-extensions@2.0.0
+pi install npm:@blueblock/pi-extensions@2.1.0
 ```
 
 ### Option 2: Install directly from GitHub
@@ -59,7 +59,7 @@ pi install git:github.com/BlueBlock/pi-extensions
 To pin a specific release tag or commit:
 
 ```bash
-pi install git:github.com/BlueBlock/pi-extensions@v2.0.0
+pi install git:github.com/BlueBlock/pi-extensions@v2.1.0
 ```
 
 ### Option 3: Install only specific extensions (selective `settings.json` filter)
@@ -144,7 +144,7 @@ Tracks active tool & MCP schema overhead, **KV cache hit efficiency**, and **Top
 
 ### `pi-coding-guard`, `pi-skill-adapter`, `empty-assistant-guard` & `pi-decision-capture`
 
-- **`pi-coding-guard` (`/coding-guard`, `/coding-guard-verify-toggle`, `/coding-guard-run`):** Zero-token, panel-free coding reliability guard that appends bounded nearest-lines rescue snippets when `edit` calls fail on whitespace/line drift, compacts noisy `bash`/`powershell` outputs (>10 KB) while preserving head, error lines, and tail, and adds an opt-in deterministic `agent_before_settle` verify gate (`.pi/verify.json` or auto-detected checks, capped at 2 retries per prompt).
+- **`pi-coding-guard` (`/coding-guard`, `/coding-guard-verify-toggle`, `/coding-guard-run`):** Zero-token, panel-free coding reliability guard that injects default shell timeouts (`90s` normal / `240s` slow builds, never overriding explicit model timeouts) with timeout diagnostic hints, appends bounded nearest-lines rescue snippets when `edit` calls fail on whitespace/line drift, compacts noisy `bash`/`powershell` outputs (>10 KB) while preserving head, error lines, and tail, and adds an opt-in deterministic `agent_before_settle` verify gate (`.pi/verify.json` or auto-detected checks, capped at 2 retries per prompt).
 - **`pi-skill-adapter` (`/audit-skills`, `/adapt-skill`):** Zero-token, panel-free on-demand skill auditor and converter that recursively scans Pi, shared `.agents`, Claude Code, Codex CLI, Cursor, Gemini CLI / Antigravity, GitHub Copilot, OpenCode, Windsurf, Cline, and Roo skill roots for baseline system-prompt token overhead, non-Pi tool names, non-Pi frontmatter directives, and broken cross-references, and converts external skills into lean Pi-native `SKILL.md` files (with optional `disable-model-invocation: true`, preview, and overwrite confirmation).
 - **`empty-assistant-guard` (`/empty-guard`):** Zero-token reliability guard for local LLM engines that strips empty/stray-token assistant turns without misattributing HTTP error turns, and stops infinite empty loops after 2 consecutive empties.
 - **`pi-decision-capture` (`/capture`, `/capture list`):** Captures auto-numbered ADRs (`0001-<slug>.md`), Deferred/Won't-Do decisions, and `AGENTS.md` rules with session-reload persistence, 1-click **Append to `AGENTS.md`**, and a `.pi/decisions/` browser. See [`extensions/pi-decision-capture/README.md`](extensions/pi-decision-capture/README.md) for a screenshot of the persisted ADR card.

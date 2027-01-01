@@ -1196,6 +1196,15 @@ test('language best-practice rules default ON for all 10 packs (including Docker
   assert.doesNotMatch(mixedPrompt, /\[Rust\]/);
   assert.doesNotMatch(mixedPrompt, /\[Docker \/ CI \/ IaC\]/);
 
+  // TypeScript/JS pack includes the pre-aborted AbortSignal listener race rule.
+  const tsPrompt = buildReviewPrompt({
+    diffText: 'diff --git a/worker.ts b/worker.ts\n+signal.addEventListener("abort", onAbort);',
+    includedFiles: ['worker.ts'],
+  });
+  assert.match(tsPrompt, /\[TypeScript \/ JS\]/);
+  assert.match(tsPrompt, /signal\.addEventListener\("abort"/);
+  assert.match(tsPrompt, /if \(signal\?\.aborted\)/);
+
   // Inline CLI rule parsing supports aliases for all 10 packs and rejects invalid values.
   const parsedCli = parseLanguageRuleArgs('c#=off ps1=off py=off iac=off c++=off sh=off sqlite=off', DEFAULT_LANGUAGE_RULES);
   assert.equal(parsedCli.error, undefined);

@@ -2,6 +2,17 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [2.1.0] - 2027-01-01
+
+### Shell Timeout Guardrails & AbortSignal Race Review Rule
+
+- **`pi-coding-guard` (`2.1.0`):**
+  - **Default shell timeout injection (`tool_call` on `bash`/`powershell`):** Injects **`90s`** for normal commands/unit tests and **`240s`** for known slow package-install, native-build, or container commands (`npm`/`pnpm`/`yarn`/`bun` install/build, `dotnet build`/`publish`, `cargo build`, `docker build`, `pip install`, `cmake`, `msbuild`, command-position `make`, etc.) whenever the model omits `timeout` (`undefined`/`null`), while always preserving any explicit `timeout` supplied by the model or user. Never throws from `tool_call` (fail-safe against non-extensible inputs).
+  - **Timeout overrides:** Configurable via `PI_CODING_GUARD_SHELL_TIMEOUT_SEC` (`5..3600`, or `0`/`off` to disable) and runtime `/coding-guard timeout <sec|off|default>`.
+  - **Timeout rescue hint (`tool_result`):** When a `bash`/`powershell` command fails due to timeout (`Command timed out after <N> seconds` / `timeout:<N>` / `ETIMEDOUT` with `isError: true`), appends a concise diagnostic hint pointing to hung tests/loops, unclosed timers/handles/sockets, interactive stdin prompts, or pre-aborted `AbortSignal` listener races (composable with >10 KB log compaction and idempotent).
+- **`pi-live-reviewer` (`2.1.0`):**
+  - **TypeScript / JS `AbortSignal` race check (`lib/languages.ts`):** Added a high-signal rule flagging `signal.addEventListener("abort", ...)` registered without checking `if (signal?.aborted)` first (or deferring work via microtasks after `abort()` already fired, leaving promises permanently unsettled). Zero extra coder prompt tokens.
+
 ## [2.0.0] - 2027-01-01
 
 ### Direct TypeScript Migration (`*.ts`, Zero Runtime Dependencies)

@@ -1,6 +1,6 @@
 {
   "name": "@blueblock/pi-extensions",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-runtime-dependency TypeScript extensions for Pi coding agent and PiChamber: autonomous dual-GPU/provider live code reviewer, isolated git worktree bakeoff, side-by-side model compare, context budget, coding guard, skill adapter, empty-turn guard, and structured decision capture.",
   "license": "MIT",
   "type": "module",
