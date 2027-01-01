@@ -10,16 +10,16 @@ Zero-dependency extensions for the [Pi coding agent](https://github.com/earendil
 
 All 8 extensions together register **4 PiChamber rail panels**, fitting PiChamber's 4-panel rail without overflow:
 
-| Extension | Commands | Rail Panel | Summary |
+| Extension | Impact | Panel | What it does |
 | :--- | :--- | :---: | :--- |
-| **[`pi-live-reviewer`](extensions/pi-live-reviewer)** | `/live-review`, `/live-review-branch`, `/live-review-rules`, `/live-review-stats`, `/live-review-promote` | Yes | Async shadow + Pre-PR branch code reviewer on a second model/GPU with cross-family auto-pick across model rotations, local defect ledger, Critical / Crit+Warn self-healing, diff-hunk cards, rule promotion, and 10 toggleable language checklists |
-| **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | `/bakeoff`, `/bakeoff-judge`, `/bakeoff-capture-adr` | Yes | Two-model, `--thinking`, or same-model Config A/B coding bakeoff in isolated git worktrees with dep-link bootstrap, dirty snapshot base, per-file diff tabs, Judge A vs B, ADR handoff, and orphan cleanup |
-| **[`pi-model-compare`](extensions/pi-model-compare)** | `/compare`, `/compare-reveal`, `/compare-judge`, `/compare-cancel` | Yes | Side-by-side prompt A/B panel for 2–4 models with dropdowns, `--thinking`, Blind A/B mode, Copy/Load-into-composer, Judge summary, and direct `/model` switching |
-| **[`pi-context-budget`](extensions/pi-context-budget)** | `/context`, `/context-compact` | Yes | Context-window breakdown (`char/4`), KV cache hit efficiency, Top 5 Context Hogs, threshold warning, composer pill, and quick-preset async `/compact` helper |
-| **[`pi-coding-guard`](extensions/pi-coding-guard)** | `/coding-guard`, `/coding-guard-verify-toggle`, `/coding-guard-run` | No | Zero-token coding reliability guard: `edit`-mismatch nearest-lines rescue, KV-cache-friendly noisy shell log compactor, and opt-in `agent_before_settle` deterministic verify gate |
-| **[`pi-skill-adapter`](extensions/pi-skill-adapter)** | `/audit-skills`, `/adapt-skill` | No | Zero-token on-demand skill auditor & converter: audits prompt-token bloat, non-Pi tools, frontmatter directives, and broken refs across Claude Code, Codex CLI, Cursor, Gemini, Copilot, OpenCode, Windsurf, Cline & Roo, and converts skills into clean Pi-native `SKILL.md` files |
-| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | `/empty-guard` *(automatic)* | No | Zero-token reliability guard that strips empty/stray-token assistant turns (protecting local KV cache) and aborts spin loops after 2 consecutive empties without misattributing HTTP errors |
-| **[`pi-decision-capture`](extensions/pi-decision-capture)** | `/capture`, `/capture list` | No | Auto-numbered ADR (`0001-*.md`), Deferred/Won't-Do, and `AGENTS.md` rule capture form with reload persistence, 1-click `AGENTS.md` append, and `.pi/decisions` browser |
+| **[`pi-live-reviewer`](extensions/pi-live-reviewer)** | **Catches bugs & security issues automatically** | Yes | Second-model/GPU shadow + Pre-PR reviewer with cross-family auto-pick, incremental follow-up diffs, local defect ledger, rule promotion, and 10 language checklists (`/live-review`, `/live-review-branch`) |
+| **[`pi-worktree-bakeoff`](extensions/pi-worktree-bakeoff)** | **Compare real fixes without risking your repo** | Yes | Isolated git worktree bakeoff (two models, `--thinking`, or Config A/B) with dep-link bootstrap, verify runs, per-file diffs, Judge A vs B, and branch/patch apply (`/bakeoff`) |
+| **[`pi-model-compare`](extensions/pi-model-compare)** | **Benchmark 2–4 models fast (incl. Blind A/B)** | Yes | Side-by-side prompt comparison with TTFT / tok/s metrics, Blind A/B reveal, Judge summary, and direct `/model` switching (`/compare`) |
+| **[`pi-context-budget`](extensions/pi-context-budget)** | **Saves context & protects KV cache** | Yes | Live context breakdown, KV cache hit rate, Top 5 context hogs, threshold warning pill, and quick-preset `/compact` (`/context`, `/context-compact`) |
+| **[`pi-coding-guard`](extensions/pi-coding-guard)** | **Fixes edit drift, shrinks noisy logs, verifies builds** | No | Edit-mismatch nearest-lines rescue, noisy shell output compactor (>10 KB), and opt-in `agent_before_settle` verify gate (`/coding-guard`) |
+| **[`pi-skill-adapter`](extensions/pi-skill-adapter)** | **Cuts baseline prompt tokens & fixes foreign skills** | No | Audits token bloat, non-Pi tools, and frontmatter across 10+ harnesses and converts skills into clean Pi-native `SKILL.md` files (`/audit-skills`, `/adapt-skill`) |
+| **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | **Stops local-LLM spin loops & wasted turns** | No | Automatically strips empty/stray-token assistant turns (protecting KV cache) and aborts after 2 consecutive empties (`/empty-guard`) |
+| **[`pi-decision-capture`](extensions/pi-decision-capture)** | **Turns session decisions into ADRs & repo rules** | No | Auto-numbered ADRs (`0001-*.md`), Deferred/Won't-Do logs, and 1-click `AGENTS.md` rule append with reload persistence (`/capture`) |
 
 ---
 
