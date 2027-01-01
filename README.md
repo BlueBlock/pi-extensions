@@ -21,6 +21,15 @@ All 8 extensions together register **4 PiChamber rail panels**, fitting PiChambe
 | **[`empty-assistant-guard`](extensions/empty-assistant-guard)** | **Stops local-LLM spin loops & wasted turns** | No | Automatically strips empty/stray-token assistant turns (protecting KV cache) and aborts after 2 consecutive empties (`/empty-guard`) |
 | **[`pi-decision-capture`](extensions/pi-decision-capture)** | **Turns session decisions into ADRs & repo rules** | No | Auto-numbered ADRs (`0001-*.md`), Deferred/Won't-Do logs, and 1-click `AGENTS.md` rule append with reload persistence (`/capture`) |
 
+### Which extensions should I turn on?
+
+Every extension adds **0 baseline system-prompt tokens**, and PiChamber lets you toggle each one globally or per project:
+
+- **Always-on reliability net (0 rail panels):** `pi-coding-guard` + `empty-assistant-guard` — rescues drifted edits, shrinks noisy shell output, and stops local-LLM empty spin loops automatically.
+- **Autonomous second-GPU / second-provider review loop:** `pi-live-reviewer` + `pi-decision-capture` — catches bugs on a second model in the background and promotes recurring defects into `AGENTS.md` rules in one click.
+- **Evaluating models, `--thinking`, or harness configs:** `pi-worktree-bakeoff` + `pi-model-compare` — A/B test real multi-file fixes in isolated git worktrees or compare 2–4 models side by side (including Blind A/B).
+- **Trimming prompt/context overhead (or migrating skills):** `pi-context-budget` + `pi-skill-adapter` — inspect KV cache efficiency and context hogs, and convert Claude Code, Codex, Cursor, Gemini, Copilot, OpenCode, Windsurf, Cline, or Roo skills into clean Pi-native `SKILL.md` files.
+
 ---
 
 ## Installation

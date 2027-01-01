@@ -15,7 +15,7 @@ Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 - **Survives session reloads:** Persists entries via `pi.appendEntry('pi-decision-capture', ...)` and rehydrates on `session_start` / `session_tree` so **Edit** and **Save** buttons on chat cards keep working after restarting or branching a session.
 - **Collision-safe file writes:** Uses atomic exclusive writes (`wx`) with automatic `-2`/`-3` disambiguation on new same-day collisions, while updating an already-saved decision's own file in place when re-saving edits.
 - **Decision browser (`/capture list`):** Scans `.pi/decisions/*.md`, displays recorded decisions and revisit triggers in a table card, and hydrates entries so `/capture-edit <slug>` can reopen them directly.
-- **Cross-extension handoff:** Listens on `pi.events` (`pi-decision-capture:open`) so `pi-worktree-bakeoff`'s **Capture Winner as ADR** button opens a pre-filled capture form seamlessly.
+- **Cross-extension handoff:** Listens on `pi.events` (`pi-decision-capture:open`) so `pi-worktree-bakeoff`'s **Capture Winner as ADR** (`/bakeoff-capture-adr`) and `pi-live-reviewer`'s **Promote to rule** (`/live-review-promote`) buttons open pre-filled capture forms seamlessly.
 
 ## Commands
 
@@ -44,7 +44,7 @@ Install the full pack or filter to just this extension in `~/.pi/agent/settings.
 {
   "packages": [
     {
-      "source": "git:github.com/BlueBlock/pi-extensions",
+      "source": "npm:@blueblock/pi-extensions",
       "extensions": ["extensions/pi-decision-capture/index.js"]
     }
   ]
