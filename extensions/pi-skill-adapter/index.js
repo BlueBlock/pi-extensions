@@ -4,13 +4,14 @@
  *
  * - Zero LLM tools, zero system-prompt hooks, zero rail panels (fits PiChamber's
  *   4-panel rail alongside the other extensions with zero overflow).
- * - `/audit-skills`: scans Pi, shared `.agents`, Gemini/Antigravity, Claude, and
- *   Cursor skill directories for prompt-token overhead, non-Pi tool names, and
- *   broken cross-references.
+ * - `/audit-skills`: scans Pi, shared `.agents`, Claude Code, Codex CLI, Cursor,
+ *   Gemini CLI / Antigravity, GitHub Copilot, OpenCode, Windsurf, Cline, and Roo
+ *   skill directories for prompt-token overhead, non-Pi tool names, non-Pi
+ *   frontmatter directives, and broken cross-references.
  * - `/adapt-skill [name-or-path]`: opens a `pichamber.form` (or CLI prompt) to
- *   convert a non-Pi skill into a clean Pi-native `SKILL.md` with optional
- *   `disable-model-invocation: true` (0 baseline prompt tokens) and explicit
- *   preview + confirmation before writing.
+ *   convert any external harness skill into a clean Pi-native `SKILL.md` with
+ *   optional `disable-model-invocation: true` (0 baseline prompt tokens) and
+ *   explicit preview + confirmation before writing.
  */
 
 import * as crypto from 'node:crypto';
@@ -96,10 +97,16 @@ export function createSkillAdapterExtension({
       const arg = String(rawArg || '').trim();
       const audit = await auditAllSkills({ roots: getRoots({ cwd }) });
 
-      // Prefer non-Pi or tool-mismatched skills first in the picker.
+      // Prefer non-Pi, tool-mismatched, or frontmatter-mismatched skills first in the picker.
       const sortedSkills = [...audit.skills].sort((a, b) => {
-        const scoreA = (!a.loadedByPi ? 4 : 0) + (a.toolFindings.length > 0 ? 2 : 0) + (a.missingSkillRefs.length > 0 ? 1 : 0);
-        const scoreB = (!b.loadedByPi ? 4 : 0) + (b.toolFindings.length > 0 ? 2 : 0) + (b.missingSkillRefs.length > 0 ? 1 : 0);
+        const scoreA = (!a.loadedByPi ? 4 : 0)
+          + (a.toolFindings.length > 0 ? 2 : 0)
+          + ((a.frontmatterFindings?.length || 0) > 0 ? 1 : 0)
+          + (a.missingSkillRefs.length > 0 ? 1 : 0);
+        const scoreB = (!b.loadedByPi ? 4 : 0)
+          + (b.toolFindings.length > 0 ? 2 : 0)
+          + ((b.frontmatterFindings?.length || 0) > 0 ? 1 : 0)
+          + (b.missingSkillRefs.length > 0 ? 1 : 0);
         return (scoreB - scoreA) || a.name.localeCompare(b.name);
       });
 
@@ -309,14 +316,14 @@ export function createSkillAdapterExtension({
     };
 
     pi.registerCommand('audit-skills', {
-      description: 'Audit Pi, .agents, and Gemini/Claude skills for token bloat, non-Pi tools, and broken refs',
+      description: 'Audit Pi, .agents, Claude, Codex, Cursor, Gemini, Copilot, OpenCode, Windsurf, Cline & Roo skills',
       handler: async (_args, ctx) => {
         await runAudit(ctx);
       },
     });
 
     pi.registerCommand('adapt-skill', {
-      description: 'Convert a non-Pi skill (Gemini/Antigravity/Claude/Cursor) into a clean Pi-native SKILL.md',
+      description: 'Convert a Claude, Codex, Cursor, Gemini, Copilot, OpenCode, Windsurf, Cline, or Roo skill into Pi SKILL.md',
       handler: async (args, ctx) => {
         await runAdaptFlow(ctx, args);
       },

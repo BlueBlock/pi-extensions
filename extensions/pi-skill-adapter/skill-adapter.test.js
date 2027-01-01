@@ -9,7 +9,9 @@ import {
   adaptSkillContent,
   auditAllSkills,
   formatAuditReportMarkdown,
+  getDefaultSkillRoots,
   parseSkillMarkdown,
+  sanitizeSkillName,
 } from './lib/adapter.js';
 
 function createFakePi() {
@@ -202,6 +204,113 @@ test('extension registers zero tools and adapts + writes a Pi skill in both PiCh
     assert.doesNotMatch(projWritten, /disable-model-invocation: true/);
   } finally {
     globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('adapts Claude Code, Codex CLI, Cursor/Windsurf, Copilot, and Cline/Roo skills without mangling plain English prose', () => {
+  // 1. Claude Code: backticked PascalCase tools + non-Pi frontmatter, preserving plain English words.
+  const claudeSrc = [
+    '---',
+    'name: pr--review',
+    'description: Review PR diffs thoroughly',
+    'allowed-tools: Read, Bash(git:*), Glob',
+    'context: fork',
+    'agent: reviewer',
+    'hooks: pre-tool',
+    '---',
+    '',
+    'Read the docs first and run a Bash script for your Task list.',
+    'Use `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `LS`, `Task`, `WebFetch`, and `TodoWrite`.',
+  ].join('\n');
+  const claudeOut = adaptSkillContent(claudeSrc, { disableModelInvocation: true });
+  assert.equal(claudeOut.name, 'pr-review', 'Consecutive hyphens must collapse per Agent Skills spec');
+  assert.match(claudeOut.outputMarkdown, /Read the docs first and run a Bash script for your Task list\./, 'Plain prose must not be mangled');
+  assert.match(claudeOut.outputMarkdown, /Use `read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`, `Task`, `WebFetch`, and `TodoWrite`\./);
+  assert.doesNotMatch(claudeOut.outputMarkdown, /^allowed-tools:/m);
+  assert.doesNotMatch(claudeOut.outputMarkdown, /^context:/m);
+  assert.doesNotMatch(claudeOut.outputMarkdown, /^agent:/m);
+  assert.doesNotMatch(claudeOut.outputMarkdown, /^hooks:/m);
+  assert.ok(claudeOut.warnings.some((w) => /context/.test(w)));
+  assert.ok(claudeOut.warnings.some((w) => /allowed-tools/.test(w)));
+  assert.ok(claudeOut.warnings.some((w) => /WebFetch/.test(w)));
+  assert.ok(claudeOut.warnings.some((w) => /TodoWrite/.test(w)));
+  assert.ok(claudeOut.warnings.some((w) => /`Task`/.test(w)));
+
+  // 2. OpenAI Codex CLI
+  const codexSrc = '---\nname: codex-flow\ndescription: Codex helper\n---\nRun `exec_command`, patch with `apply_patch`, delegate via `spawn_agent`, track with `update_plan`.\n';
+  const codexOut = adaptSkillContent(codexSrc);
+  assert.match(codexOut.outputMarkdown, /Run `bash`, patch with `edit`, delegate via `subagent`/);
+  assert.ok(codexOut.warnings.some((w) => /update_plan/.test(w)));
+
+  // 3. Cursor / Windsurf
+  const cursorSrc = '---\nname: cursor-flow\ndescription: Cursor helper\nglobs: "*.ts"\nalwaysApply: true\n---\nUse `run_terminal_cmd`, `codebase_search`, `file_search`, `list_dir`, and `delete_file`.\n';
+  const cursorOut = adaptSkillContent(cursorSrc);
+  assert.match(cursorOut.outputMarkdown, /Use `bash`, `grep`, `find`, `ls`, and `delete_file`/);
+  assert.doesNotMatch(cursorOut.outputMarkdown, /^globs:/m);
+  assert.doesNotMatch(cursorOut.outputMarkdown, /^alwaysApply:/m);
+  assert.ok(cursorOut.warnings.some((w) => /delete_file/.test(w)));
+
+  // 4. GitHub Copilot / VS Code
+  const copilotSrc = '---\nname: copilot-flow\ndescription: Copilot helper\napplyTo: "**/*.js"\n---\nUse `run_in_terminal`, `create_file`, `replace_string_in_file`, and `fetch_webpage`.\n';
+  const copilotOut = adaptSkillContent(copilotSrc);
+  assert.match(copilotOut.outputMarkdown, /Use `bash`, `write`, `edit`, and `fetch_webpage`/);
+  assert.doesNotMatch(copilotOut.outputMarkdown, /^applyTo:/m);
+  assert.ok(copilotOut.warnings.some((w) => /fetch_webpage/.test(w)));
+
+  // 5. Cline / Roo Code + missing description fallback
+  const clineSrc = '---\nname: cline-flow\n---\nUse `execute_command`, `replace_in_file`, `write_to_file`, `search_files`, `list_files`, `ask_followup_question`, and `attempt_completion`.\n';
+  const clineOut = adaptSkillContent(clineSrc);
+  assert.match(clineOut.outputMarkdown, /^description: 'Pi-adapted skill: cline-flow'$/m);
+  assert.match(clineOut.outputMarkdown, /Use `bash`, `edit`, `write`, `grep`, `ls`, `direct question`, and `attempt_completion`/);
+  assert.ok(clineOut.warnings.some((w) => /attempt_completion/.test(w)));
+  assert.ok(clineOut.warnings.some((w) => /fallback `description`/.test(w)));
+
+  assert.equal(sanitizeSkillName('Foo  --  Bar!'), 'foo-bar');
+});
+
+test('getDefaultSkillRoots covers all major harnesses and auditAllSkills scans nested skills + reports frontmatter issues', async () => {
+  const roots = getDefaultSkillRoots({
+    cwd: '/repo',
+    homeDir: '/home/dev',
+    env: {
+      PI_CODING_AGENT_DIR: '/custom/pi',
+      CLAUDE_CONFIG_DIR: '/custom/claude',
+      CODEX_HOME: '/custom/codex',
+      XDG_CONFIG_HOME: '/custom/xdg',
+    },
+  });
+  const ids = new Set(roots.map((r) => r.id));
+  for (const expected of [
+    'pi-user', 'pi-project', 'agents-user', 'agents-project',
+    'claude-user', 'claude-project', 'codex-user', 'codex-project',
+    'cursor-user', 'cursor-project', 'gemini-user', 'gemini-cli-user', 'gemini-project',
+    'copilot-user', 'copilot-project', 'opencode-user', 'opencode-project',
+    'windsurf-user', 'windsurf-project', 'cline-user', 'cline-project', 'roo-user', 'roo-project',
+  ]) {
+    assert.ok(ids.has(expected), `Expected default skill root "${expected}"`);
+  }
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-skill-nested-'));
+  try {
+    const claudeNested = path.join(tmp, 'claude', 'team', 'release-check');
+    await fs.mkdir(claudeNested, { recursive: true });
+    await fs.writeFile(
+      path.join(claudeNested, 'SKILL.md'),
+      '---\nname: release-check\ndescription: Release check\ncontext: fork\n---\nRun `Bash` and `Glob`.\n',
+      'utf8',
+    );
+    const audit = await auditAllSkills({
+      roots: [{ id: 'claude-user', label: 'Claude Code', dir: path.join(tmp, 'claude'), loadedByPi: false }],
+    });
+    assert.equal(audit.nonPiOnly.length, 1);
+    assert.equal(audit.withNonPiTools.length, 1);
+    assert.equal(audit.withFrontmatterIssues.length, 1);
+    const md = formatAuditReportMarkdown(audit);
+    assert.match(md, /claude-user: 1/);
+    assert.match(md, /Non-Pi Frontmatter Directives/);
+    assert.match(md, /`context`/);
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });

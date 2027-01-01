@@ -1,7 +1,7 @@
 {
   "name": "pi-skill-adapter",
   "version": "1.0.0",
-  "description": "Zero-prompt-token on-demand skill auditor and converter for Pi and PiChamber: audits installed skills for prompt-token bloat, non-Pi tool names, and broken cross-references, and converts Gemini/Antigravity/Claude skills into lean Pi-native SKILL.md files.",
+  "description": "Zero-prompt-token on-demand skill auditor and converter for Pi and PiChamber: audits Pi, .agents, Claude Code, Codex CLI, Cursor, Gemini CLI / Antigravity, GitHub Copilot, OpenCode, Windsurf, Cline, and Roo skills for prompt-token bloat, non-Pi tool names, non-Pi frontmatter directives, and broken cross-references, and converts them into lean Pi-native SKILL.md files.",
   "license": "MIT",
   "type": "module",
   "engines": {
