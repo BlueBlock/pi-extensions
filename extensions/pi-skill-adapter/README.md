@@ -43,7 +43,7 @@ Install the full pack or filter to just this extension in `~/.pi/agent/settings.
   "packages": [
     {
       "source": "npm:@blueblock/pi-extensions",
-      "extensions": ["extensions/pi-skill-adapter/index.js"]
+      "extensions": ["extensions/pi-skill-adapter/index.ts"]
     }
   ]
 }

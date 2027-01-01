@@ -2,6 +2,21 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [2.0.0] - 2027-01-01
+
+### Direct TypeScript Migration (`*.ts`, Zero Runtime Dependencies)
+
+- **Migrated all 8 extensions (34 source & test files) to strict, direct erasable-syntax TypeScript (`.ts`):**
+  - Runs natively in Pi CLI, PiChamber, and Node.js `>=22.18.0` without any `dist/` build step or runtime npm dependencies (`typescript` and `@types/node` are `devDependencies` only, never shipped in the published package).
+  - Added strict `tsconfig.json` (`strict: true`, `noImplicitAny: true`, `noUnusedLocals: true`, `noUnusedParameters: true`, `erasableSyntaxOnly: true`, `verbatimModuleSyntax: true`, `allowImportingTsExtensions: true`, `noEmit: true`).
+  - Added shared ambient contracts in `types/pi-extensions.d.ts` covering Pi SDK hooks, PiChamber API v1 (`control` icon allowlist, `form` forbidding `defaultValue`, `panel`, `card`, `choose`), and typed cross-extension `pi.events` channels (`pi-decision-capture:open`, `pi-live-reviewer:model`, `pi-live-reviewer:query-model`) — while keeping every `extensions/<name>/` folder 100% standalone with zero `../../` runtime imports.
+  - Updated `scripts/test.mjs`, `.github/workflows/ci.yml`, and `.github/workflows/publish-npm.yml` to enforce `npm run typecheck`, zero stray `.js` files under `extensions/`, 3-way `lib/spawn.ts` parity, and all 71 unit/integration tests across Ubuntu, Windows, and macOS (Node 22 & 24).
+
+### Breaking Changes
+
+- **Entrypoint filenames changed (`index.js` → `index.ts`):** Users who install the full pack (`pi install npm:@blueblock/pi-extensions` or via PiChamber Browse) upgrade seamlessly. Users with selective `settings.json` filters pinning individual paths should update `extensions/<name>/index.js` → `extensions/<name>/index.ts`.
+- **Minimum Node.js version:** Raised `engines.node` from `>=20` to `>=22.18.0` for native erasable TypeScript execution.
+
 ## [1.2.0] - 2027-01-01
 
 ### Two New Zero-Token Extensions & Major Reviewer/Bakeoff Upgrades

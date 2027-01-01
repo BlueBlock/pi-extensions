@@ -1,6 +1,6 @@
 {
   "name": "pi-model-compare",
-  "version": "1.1.1",
+  "version": "2.0.0",
   "license": "MIT",
   "type": "module",
   "description": "Side-by-side local model comparison / prompt A/B panel for PiChamber and Pi CLI. Sequential and no-tools by default to prevent VRAM thrashing and workspace drift.",
@@ -10,7 +10,7 @@
   ],
   "pi": {
     "extensions": [
-      "./index.js"
+      "./index.ts"
     ]
   },
   "pichamber": {
@@ -20,5 +20,8 @@
     "type": "git",
     "url": "git+https://github.com/BlueBlock/pi-extensions.git",
     "directory": "extensions/pi-model-compare"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }

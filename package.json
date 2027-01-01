@@ -1,15 +1,15 @@
 {
   "name": "@blueblock/pi-extensions",
-  "version": "1.2.0",
-  "description": "Zero-dependency extensions for Pi coding agent and PiChamber: autonomous dual-GPU/provider live code reviewer, isolated git worktree bakeoff, side-by-side model compare, context budget, coding guard, skill adapter, empty-turn guard, and structured decision capture.",
+  "version": "2.0.0",
+  "description": "Zero-runtime-dependency TypeScript extensions for Pi coding agent and PiChamber: autonomous dual-GPU/provider live code reviewer, isolated git worktree bakeoff, side-by-side model compare, context budget, coding guard, skill adapter, empty-turn guard, and structured decision capture.",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18.0"
   },
   "files": [
     "extensions/",
-    "!extensions/**/*.test.js",
+    "!extensions/**/*.test.ts",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -45,21 +45,26 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/empty-assistant-guard/index.js",
-      "./extensions/pi-coding-guard/index.js",
-      "./extensions/pi-context-budget/index.js",
-      "./extensions/pi-decision-capture/index.js",
-      "./extensions/pi-live-reviewer/index.js",
-      "./extensions/pi-model-compare/index.js",
-      "./extensions/pi-skill-adapter/index.js",
-      "./extensions/pi-worktree-bakeoff/index.js"
+      "./extensions/empty-assistant-guard/index.ts",
+      "./extensions/pi-coding-guard/index.ts",
+      "./extensions/pi-context-budget/index.ts",
+      "./extensions/pi-decision-capture/index.ts",
+      "./extensions/pi-live-reviewer/index.ts",
+      "./extensions/pi-model-compare/index.ts",
+      "./extensions/pi-skill-adapter/index.ts",
+      "./extensions/pi-worktree-bakeoff/index.ts"
     ]
   },
   "pichamber": {
     "apiVersion": 1
   },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "check": "node scripts/test.mjs --check-only",
     "test": "node scripts/test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

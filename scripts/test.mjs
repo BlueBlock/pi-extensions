@@ -205,13 +205,17 @@ for (const entry of rootEntrypointSet) {
   }
 }
 
-// 2. Syntax-check all JS files.
+// 2. Syntax-check all TypeScript source files (and ensure zero stray .js files under extensions/).
 const allFiles = walkFiles(extensionsDir);
-const jsFiles = allFiles.filter((f) => /\.[cm]?js$/i.test(f));
-const nonTestJsFiles = jsFiles.filter((f) => !/\.test\.[cm]?js$/i.test(f));
-const testFiles = jsFiles.filter((f) => /\.test\.[cm]?js$/i.test(f)).sort();
+const strayJs = allFiles.filter((f) => /\.[cm]?js$/i.test(f));
+if (strayJs.length > 0) {
+  throw new Error(`Unexpected .js file(s) under extensions/ (all extensions are TypeScript .ts): ${strayJs.map((f) => normalizePosix(path.relative(rootDir, f))).join(', ')}`);
+}
+const sourceFiles = allFiles.filter((f) => /\.[cm]?ts$/i.test(f));
+const nonTestSourceFiles = sourceFiles.filter((f) => !/\.test\.[cm]?ts$/i.test(f));
+const testFiles = sourceFiles.filter((f) => /\.test\.[cm]?ts$/i.test(f)).sort();
 
-for (const file of jsFiles) {
+for (const file of sourceFiles) {
   const res = spawnSync(process.execPath, ['--check', file], { stdio: 'inherit' });
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
@@ -223,7 +227,7 @@ const seenPanelIds = new Map();
 const seenControlIds = new Map();
 const seenCommands = new Map();
 
-for (const file of nonTestJsFiles) {
+for (const file of nonTestSourceFiles) {
   const rel = normalizePosix(path.relative(rootDir, file));
   const src = fs.readFileSync(file, 'utf8');
 
@@ -280,7 +284,7 @@ if (seenPanelIds.size > MAX_RAIL_PANELS) {
 }
 
 // 4. Verify offline panel HTML files (zero external URLs, valid embedded script, < 256 KB worst-case payload).
-const panelFiles = jsFiles.filter((f) => path.basename(f) === 'panel-html.js').sort();
+const panelFiles = sourceFiles.filter((f) => /^panel-html\.[cm]?[jt]s$/i.test(path.basename(f))).sort();
 for (const file of panelFiles) {
   const rel = normalizePosix(path.relative(rootDir, file));
   const src = fs.readFileSync(file, 'utf8');
@@ -371,10 +375,10 @@ for (const file of panelFiles) {
   }
 }
 
-// 5. Verify shared lib/spawn.js parity across all child-spawning extensions.
-const spawnFiles = jsFiles.filter((f) => path.basename(f) === 'spawn.js').sort();
+// 5. Verify shared lib/spawn.ts parity across all child-spawning extensions.
+const spawnFiles = sourceFiles.filter((f) => /^spawn\.[cm]?[jt]s$/i.test(path.basename(f))).sort();
 if (spawnFiles.length < 3) {
-  throw new Error(`Expected at least 3 lib/spawn.js files, found ${spawnFiles.length}.`);
+  throw new Error(`Expected at least 3 lib/spawn.ts files, found ${spawnFiles.length}.`);
 }
 let referenceSpawnCore = null;
 let referenceSpawnPath = '';
@@ -401,7 +405,7 @@ for (const file of spawnFiles) {
 }
 
 console.log(
-  `Syntax, manifest & contract checks passed (${declared.length} extensions, ${jsFiles.length} JS files, ${panelFiles.length} offline panels, ${spawnFiles.length} synced spawn cores, ${seenPanelIds.size} rail panels, ${seenCommands.size} commands).`,
+  `Syntax, manifest & contract checks passed (${declared.length} extensions, ${sourceFiles.length} TS/JS files, ${panelFiles.length} offline panels, ${spawnFiles.length} synced spawn cores, ${seenPanelIds.size} rail panels, ${seenCommands.size} commands).`,
 );
 if (checkOnly) process.exit(0);
 

@@ -43,7 +43,7 @@ Install the full pack or filter to just this extension in `~/.pi/agent/settings.
   "packages": [
     {
       "source": "npm:@blueblock/pi-extensions",
-      "extensions": ["extensions/pi-model-compare/index.js"]
+      "extensions": ["extensions/pi-model-compare/index.ts"]
     }
   ]
 }

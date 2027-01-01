@@ -37,5 +37,11 @@ jobs:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
 
+      - name: Install devDependencies (TypeScript & @types/node)
+        run: npm ci
+
+      - name: Run strict TypeScript typecheck
+        run: npm run typecheck
+
       - name: Run syntax, manifest, offline-asset, and unit tests
         run: npm test

@@ -2,11 +2,11 @@
 
 ## Supported Versions
 
-I maintain and ship fixes on `main` and the latest `v1.x` release tag.
+I maintain and ship fixes on `main` and the latest release tag.
 
 | Version | Supported |
 | --- | --- |
-| Latest `1.x` / `main` | Yes |
+| Latest release / `main` | Yes |
 | Older tags | No |
 
 ## Reporting a Vulnerability

@@ -1,6 +1,6 @@
 {
   "name": "pi-live-reviewer",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "license": "MIT",
   "type": "module",
   "description": "Async over-the-shoulder shadow and Pre-PR branch code reviewer on a second model/GPU for PiChamber and Pi CLI. Zero default prompt overhead, cross-family auto-pick across model rotations, incremental follow-up diffing, Critical / Crit+Warn self-healing, local defect ledger, rule promotion, and 10 toggleable language/infra checklists.",
@@ -10,7 +10,7 @@
   ],
   "pi": {
     "extensions": [
-      "./index.js"
+      "./index.ts"
     ]
   },
   "pichamber": {
@@ -20,5 +20,8 @@
     "type": "git",
     "url": "git+https://github.com/BlueBlock/pi-extensions.git",
     "directory": "extensions/pi-live-reviewer"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }

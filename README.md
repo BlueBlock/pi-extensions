@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/%40blueblock%2Fpi-extensions)](https://www.npmjs.com/package/@blueblock/pi-extensions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Zero-dependency extensions for the [Pi coding agent](https://github.com/earendil-works/pi) and PiChamber (`pichamber.apiVersion: 1`). Every extension works in both **PiChamber** (panels, composer controls, forms, and chat cards) and **plain Pi CLI**, uses pure Node.js ESM with zero runtime npm packages, and keeps all UI assets 100% offline with zero telemetry.
+Zero-runtime-dependency TypeScript extensions for the [Pi coding agent](https://github.com/earendil-works/pi) and PiChamber (`pichamber.apiVersion: 1`). Every extension works in both **PiChamber** (panels, composer controls, forms, and chat cards) and **plain Pi CLI**, ships as direct erasable-syntax TypeScript (`.ts`) with zero runtime npm packages and zero build artifacts, and keeps all UI assets 100% offline with zero telemetry.
 
 ## Included Extensions
 
@@ -47,7 +47,7 @@ pi install npm:@blueblock/pi-extensions
 To pin a specific version:
 
 ```bash
-pi install npm:@blueblock/pi-extensions@1.2.0
+pi install npm:@blueblock/pi-extensions@2.0.0
 ```
 
 ### Option 2: Install directly from GitHub
@@ -59,7 +59,7 @@ pi install git:github.com/BlueBlock/pi-extensions
 To pin a specific release tag or commit:
 
 ```bash
-pi install git:github.com/BlueBlock/pi-extensions@v1.2.0
+pi install git:github.com/BlueBlock/pi-extensions@v2.0.0
 ```
 
 ### Option 3: Install only specific extensions (selective `settings.json` filter)
@@ -72,7 +72,7 @@ If you only want `pi-live-reviewer` (or any subset) on the Pi CLI, add a filtere
     {
       "source": "npm:@blueblock/pi-extensions",
       "extensions": [
-        "extensions/pi-live-reviewer/index.js"
+        "extensions/pi-live-reviewer/index.ts"
       ]
     }
   ]
@@ -159,13 +159,21 @@ Tracks active tool & MCP schema overhead, **KV cache hit efficiency**, and **Top
 
 ## Development & Testing
 
-Requires Node.js 20+. No `npm install` needed:
+Requires Node.js 22.18+ (runs erasable-syntax `.ts` files natively with zero build step):
 
 ```bash
+npm test              # Runs immediately with zero npm install needed
+```
+
+To also run strict TypeScript typechecking (`tsc --noEmit`, devDependencies only):
+
+```bash
+npm ci
+npm run typecheck
 npm test
 ```
 
-`npm test` syntax-checks every JavaScript file, verifies root and sub-package `pi.extensions` / `pichamber.apiVersion: 1` manifests, enforces PiChamber form/ID/command contracts and shared `lib/spawn.js` parity, checks that offline panel HTML and worst-case compacted payloads contain zero external CDN URLs and stay under 256 KB, and runs the full `node --test` suite across all 8 extensions.
+`npm run typecheck` enforces strict TypeScript (`strict`, `erasableSyntaxOnly`, `verbatimModuleSyntax`) against shared Pi SDK, PiChamber API v1, and `pi.events` contracts (`types/pi-extensions.d.ts`). `npm test` syntax-checks every `.ts` file, verifies root and sub-package `pi.extensions` / `pichamber.apiVersion: 1` manifests, enforces PiChamber form/ID/command/icon contracts and shared `lib/spawn.ts` parity, checks that offline panel HTML and worst-case compacted payloads contain zero external CDN URLs and stay under 256 KB, and runs the full `node --test` suite across all 8 extensions.
 
 ## Privacy & Supply-Chain Stewardship
 

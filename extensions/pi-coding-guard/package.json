@@ -1,11 +1,11 @@
 {
   "name": "pi-coding-guard",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Zero-prompt-token coding reliability guard for Pi and PiChamber: edit-mismatch nearest-lines rescue, noisy shell log compaction (KV-cache friendly), and deterministic agent_before_settle verify gate.",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18.0"
   },
   "keywords": [
     "pi-package",
@@ -21,7 +21,7 @@
   },
   "pi": {
     "extensions": [
-      "./index.js"
+      "./index.ts"
     ]
   },
   "pichamber": {
