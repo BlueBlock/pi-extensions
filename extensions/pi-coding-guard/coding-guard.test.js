@@ -57,6 +57,16 @@ test('findBestMatchingWindow locates drifted oldText with accurate 1-indexed lin
   assert.ok(match);
   assert.ok(match.startLine <= 5 && match.endLine >= 9);
   assert.match(match.snippet, /5 \| export function parseRetryHeader/);
+
+  // Short 1-line expression drift (trailing semicolon + 1-char vars) still rescues cleanly,
+  // while bare single-keyword lines like `return;` / `continue;` do not false-match unrelated needles.
+  const shortSrc = 'export function add(a, b) {\n  return a + b;\n}\n';
+  const shortMatch = findBestMatchingWindow(shortSrc, 'return a + b + 999;');
+  assert.ok(shortMatch);
+  assert.match(shortMatch.snippet, /2 \|   return a \+ b;/);
+
+  const keywordOnlySrc = 'function noop() {\n  return;\n}\n';
+  assert.equal(findBestMatchingWindow(keywordOnlySrc, 'return completelyDifferentCall(xyz);'), null);
 });
 
 test('compactShellOutput collapses noisy middle lines while keeping head, error lines, and tail', () => {

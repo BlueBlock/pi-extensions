@@ -25,6 +25,10 @@ function tokenizeLine(line) {
     .filter((t) => t.length >= 2);
 }
 
+function stripTrailingStatementPunct(line) {
+  return String(line || '').replace(/[;,{}\s]+$/g, '');
+}
+
 /**
  * Find the closest matching line window in `fileText` for a failed `oldText` snippet.
  * Returns `{ startLine, endLine, score, snippet }` (1-indexed lines) or `null`.
@@ -40,6 +44,7 @@ export function findBestMatchingWindow(fileText, oldText, { radius = 7 } = {}) {
   const anchorLines = needleLines.slice(0, 8);
   const needleTokens = new Set(anchorLines.flatMap(tokenizeLine));
   const firstTrimmed = anchorLines[0].toLowerCase();
+  const firstCore = stripTrailingStatementPunct(firstTrimmed);
 
   let bestIdx = -1;
   let bestScore = 0;
@@ -47,12 +52,18 @@ export function findBestMatchingWindow(fileText, oldText, { radius = 7 } = {}) {
   for (let i = 0; i < fileLines.length; i += 1) {
     const rawTrimmed = fileLines[i].trim().toLowerCase();
     if (!rawTrimmed) continue;
+    const rawCore = stripTrailingStatementPunct(rawTrimmed);
     let score = 0;
 
     if (rawTrimmed === firstTrimmed) {
       score += 12;
+    } else if (rawCore && rawCore === firstCore && rawCore.length >= 6) {
+      score += 10;
     } else if (rawTrimmed.includes(firstTrimmed) || firstTrimmed.includes(rawTrimmed)) {
       if (Math.min(rawTrimmed.length, firstTrimmed.length) >= 6) score += 7;
+    } else if (rawCore && firstCore && (rawCore.includes(firstCore) || firstCore.includes(rawCore))) {
+      const shorter = rawCore.length <= firstCore.length ? rawCore : firstCore;
+      if (shorter.length >= 8 && /\s/.test(shorter)) score += 7;
     }
 
     // Check subsequent anchor lines in the local window.
