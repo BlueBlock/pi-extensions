@@ -1,0 +1,30 @@
+{
+  "name": "pi-skill-adapter",
+  "version": "1.0.0",
+  "description": "Zero-prompt-token on-demand skill auditor and converter for Pi and PiChamber: audits installed skills for prompt-token bloat, non-Pi tool names, and broken cross-references, and converts Gemini/Antigravity/Claude skills into lean Pi-native SKILL.md files.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "pi-package",
+    "pichamber",
+    "skills",
+    "converter",
+    "local-llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-skill-adapter"
+  },
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  }
+}

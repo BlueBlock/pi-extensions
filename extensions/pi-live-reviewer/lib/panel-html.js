@@ -358,6 +358,8 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
       sendBtn.onclick = () => runCmd('live-review-send', finding.id);
       const draftBtn = el('button', 'btn', 'Draft in composer');
       draftBtn.onclick = () => runCmd('live-review-draft', finding.id);
+      const promoBtn = el('button', 'btn', 'Promote to rule');
+      promoBtn.onclick = () => runCmd('live-review-promote', finding.id);
       const supBtn = el('button', 'btn', 'Suppress in repo rules');
       supBtn.onclick = () => runCmd('live-review-suppress', finding.id);
       const disBtn = el('button', 'btn danger', 'Dismiss');
@@ -365,7 +367,7 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
         runCmd('live-review-dismiss', finding.id);
         openDetail(null);
       };
-      acts.append(sendBtn, draftBtn, supBtn, disBtn);
+      acts.append(sendBtn, draftBtn, promoBtn, supBtn, disBtn);
       card.append(acts);
       root.append(card);
     }
@@ -449,7 +451,7 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
       const rows = [
         ['Reviewer', (data.reviewerModel || '(not configured — click Configure)') + thinkingLabel],
         ['Trigger', data.triggerMode === 'edit_debounced' ? ('Debounced edit/write (' + data.debounceSec + 's)') : 'Turn end (default)'],
-        ['Mode', (data.toolMode === 'read_only_tools' ? 'Read-only tools' : 'Diff only (no tools)') + ' · ' + (data.autoSend === 'critical_only' ? 'Auto-send Critical ON' : 'Human-in-the-loop')],
+        ['Mode', (data.toolMode === 'read_only_tools' ? 'Read-only tools' : 'Diff only (no tools)') + ' · ' + (data.autoSend === 'critical_and_warning' ? 'Auto-send Crit+Warn ON' : (data.autoSend === 'critical_only' ? 'Auto-send Critical ON' : 'Human-in-the-loop'))],
         ...(data.rulesSummary
           ? [['Rules', data.rulesSummary + (data.hasProjectRules ? ' + .pi/live-reviewer-rules.md' : '') + (data.lastMatchedLanguages && data.lastMatchedLanguages.length > 0 ? (' (last: ' + data.lastMatchedLanguages.join(', ') + ')') : '')]]
           : []),
@@ -471,7 +473,7 @@ export const LIVE_REVIEWER_PANEL_HTML = `<!doctype html>
         root.append(el('div', 'banner', 'Reviewer uses the same provider as the active model. Consider selecting a model on a separate GPU/provider to avoid contention.'));
       }
       if (data.autoPausedByCap) {
-        root.append(el('div', 'banner', 'Auto-send Critical paused after ' + data.maxConsecutiveAuto + ' consecutive steers (loop guard). Send manually below or submit a new user message to reset.'));
+        root.append(el('div', 'banner', 'Auto-send paused after ' + data.maxConsecutiveAuto + ' consecutive steers (loop guard). Send manually below or submit a new user message to reset.'));
       }
       if (data.lastError) {
         root.append(el('div', 'banner err', 'Last review error: ' + data.lastError));

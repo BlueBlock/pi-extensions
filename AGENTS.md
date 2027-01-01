@@ -4,12 +4,14 @@ Zero-dependency ESM monorepo of Pi coding agent / PiChamber (`pichamber.apiVersi
 
 ## Layout
 
-- `package.json` — Root Pi package manifest declaring all 6 extension entrypoints under `pi.extensions`.
+- `package.json` — Root Pi package manifest declaring all 8 extension entrypoints under `pi.extensions`.
 - `scripts/test.mjs` — Cross-platform syntax check, manifest check, offline-panel CDN check, and `node --test` runner (`npm test`).
 - `extensions/empty-assistant-guard/` — Zero-token `context` / `turn_end` guard stripping empty assistant turns and aborting loops after 2 consecutive empties.
+- `extensions/pi-coding-guard/` — Zero-token, panel-free coding reliability guard (`lib/guard.js`): `edit`-mismatch nearest-lines rescue, noisy shell output compactor, and opt-in `agent_before_settle` verify gate.
+- `extensions/pi-skill-adapter/` — Zero-token, panel-free on-demand skill auditor & converter (`lib/adapter.js`): audits prompt-token overhead, non-Pi tools, and broken refs (`/audit-skills`), and converts non-Pi `SKILL.md` files into Pi-native skills (`/adapt-skill`).
 - `extensions/pi-context-budget/` — Context-window breakdown (`char/4`), rail panel, composer pill, and async `/compact` helper.
 - `extensions/pi-decision-capture/` — Structured ADR, Deferred/Won't-Do, and `AGENTS.md` rule capture form, chat card, and `.pi/decisions` writer.
-- `extensions/pi-live-reviewer/` — Async shadow code reviewer on a second model/GPU (`lib/diff.js`, `lib/languages.js`, `lib/queue.js`, `lib/reviewer.js`, `lib/spawn.js`, `lib/panel-html.js`).
+- `extensions/pi-live-reviewer/` — Async shadow code reviewer on a second model/GPU (`lib/diff.js`, `lib/languages.js`, `lib/metrics.js`, `lib/queue.js`, `lib/reviewer.js`, `lib/spawn.js`, `lib/panel-html.js`).
 - `extensions/pi-model-compare/` — Side-by-side prompt A/B panel for 2–4 models (`lib/compare.js`, `lib/spawn.js`, `lib/panel-html.js`).
 - `extensions/pi-worktree-bakeoff/` — Isolated detached git worktree two-model coding bakeoff (`lib/bakeoff.js`, `lib/worktree.js`, `lib/spawn.js`, `lib/panel-html.js`).
 

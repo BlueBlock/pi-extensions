@@ -200,6 +200,96 @@ export function splitUnifiedDiffByFile(diffText) {
   }));
 }
 
+const DIFF_FOOTER_RE = /\n\n(?:# Omitted\/Skipped Files\n[\s\S]*|\.\.\. \[diff capped:[^\n]*\])$/;
+
+function splitDiffSummaryFooter(diffText) {
+  const raw = String(diffText || '');
+  const match = DIFF_FOOTER_RE.exec(raw);
+  if (!match) return { body: raw, footer: '' };
+  return {
+    body: raw.slice(0, match.index),
+    footer: match[0].trim(),
+  };
+}
+
+/**
+ * Compute per-file SHA-256 hashes for a unified diff payload.
+ */
+export function computePerFileDiffHashes(diffText) {
+  const { body } = splitDiffSummaryFooter(diffText);
+  const map = new Map();
+  for (const sec of splitUnifiedDiffByFile(body)) {
+    if (!sec.file || sec.file === '(diff)') continue;
+    map.set(sec.file, hashText(sec.text.trimEnd()));
+  }
+  return map;
+}
+
+/**
+ * Narrow an automatic follow-up working diff to only files whose diff changed
+ * since the previous completed review, preserving unchanged files in metadata
+ * so callers never falsely mark unchanged-file findings as resolved.
+ */
+export function narrowDiffToChangedFiles({ diffText = '', previousFileHashes = null } = {}) {
+  const { body, footer } = splitDiffSummaryFooter(diffText);
+  const sections = splitUnifiedDiffByFile(body);
+  const nextFileHashes = new Map();
+  for (const sec of sections) {
+    if (sec.file && sec.file !== '(diff)') {
+      nextFileHashes.set(sec.file, hashText(sec.text.trimEnd()));
+    }
+  }
+
+  if (!(previousFileHashes instanceof Map) || previousFileHashes.size === 0 || sections.length <= 1) {
+    return {
+      diffText: String(diffText || ''),
+      narrowed: false,
+      changedFiles: sections.map((s) => s.file).filter((f) => f && f !== '(diff)'),
+      unchangedFiles: [],
+      nextFileHashes,
+    };
+  }
+
+  const changedSections = [];
+  const changedFiles = [];
+  const unchangedFiles = [];
+
+  for (const sec of sections) {
+    if (!sec.file || sec.file === '(diff)') {
+      changedSections.push(sec.text);
+      continue;
+    }
+    const prevHash = previousFileHashes.get(sec.file);
+    const curHash = nextFileHashes.get(sec.file);
+    if (prevHash && prevHash === curHash) {
+      unchangedFiles.push(sec.file);
+    } else {
+      changedSections.push(sec.text);
+      changedFiles.push(sec.file);
+    }
+  }
+
+  if (unchangedFiles.length === 0 || changedFiles.length === 0) {
+    return {
+      diffText: String(diffText || ''),
+      narrowed: false,
+      changedFiles: sections.map((s) => s.file).filter((f) => f && f !== '(diff)'),
+      unchangedFiles: [],
+      nextFileHashes,
+    };
+  }
+
+  const narrowedBody = changedSections.join('\n\n').trim();
+  const narrowedText = footer ? `${narrowedBody}\n\n${footer}` : narrowedBody;
+  return {
+    diffText: narrowedText,
+    narrowed: true,
+    changedFiles,
+    unchangedFiles,
+    nextFileHashes,
+  };
+}
+
 /**
  * Synthesize a unified-diff section for a new untracked text file.
  */

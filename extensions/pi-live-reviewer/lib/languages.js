@@ -22,7 +22,7 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     pathPatterns: Object.freeze([]),
     rules: Object.freeze([
       'Async & concurrency: flag `async void` (outside UI event handlers), sync-over-async deadlocks (`.Result`/`.Wait()`/`.GetAwaiter().GetResult()`), `lock` held across `await`, and unsynchronized shared mutable state.',
-      'DI, resources & cancellation: flag captive dependencies (scoped service captured in a singleton), per-request `new HttpClient()` socket exhaustion, undisposed `IDisposable`/`IAsyncDisposable` handles/streams/timers/semaphores, and dropped `CancellationToken` propagation on async I/O.',
+      'DI, resources & cancellation: flag captive dependencies (scoped service captured in a singleton), per-request `new HttpClient()` socket exhaustion, undisposed `IDisposable`/`IAsyncDisposable` handles/streams/timers/semaphores, dropped `CancellationToken` propagation on async I/O or retry delays, and `StopAsync()`/`DisposeAsync()` paths that hang instead of cancelling in-flight work and rejecting queued jobs.',
       'Security, safety & AOT: flag SQL/command/path-traversal injection, unsafe deserialization (`BinaryFormatter`, `TypeNameHandling.All`/`Auto`), null-deref bugs at trust boundaries, P/Invoke handle leaks, and reflection/unannotated `JsonSerializer` calls that break NativeAOT trimming when `PublishAot` is used.',
     ]),
   }),
@@ -49,8 +49,8 @@ export const LANGUAGE_RULE_PACKS = Object.freeze([
     basenames: Object.freeze([]),
     pathPatterns: Object.freeze([]),
     rules: Object.freeze([
-      'Security & trust boundaries: flag XSS (`innerHTML`/`dangerouslySetInnerHTML`), SSRF (unvalidated URLs, redirects, or private-IP DNS), SQL/command/path-traversal injection, prototype pollution (`__proto__`/`constructor`), missing auth/origin/CSRF checks or non-timing-safe token checks on endpoints, and unvalidated external JSON cast via `as any`.',
-      'Async & lifecycle: flag floating/unhandled Promises, shared-state races across `await`, missing `AbortSignal`/timeout propagation, and leaked timers, listeners, streams, or child processes.',
+      'Security & trust boundaries: flag XSS (`innerHTML`/`dangerouslySetInnerHTML`), SSRF (unvalidated URLs, redirects, or private-IP DNS), SQL/command/tar-flag/path-traversal/symlink (`realpath`) injection, prototype pollution (`__proto__`/`constructor`), missing/fail-open auth or non-timing-safe token checks, unbounded request body reads (missing 413 size cap), and unvalidated external JSON cast via `as any`.',
+      'Async & lifecycle: flag floating/unhandled Promises, shared-state races across `await`, missing `AbortSignal`/timeout propagation (especially `stop()`/`close()` hanging on in-flight I/O or draining queued work instead of aborting), unbounded in-memory dedupe/idempotency caches or permanently poisoned failed keys, and leaked timers, listeners, streams, or child processes.',
       'State & persistence invariants: flag stale closures or missing cleanup in UI effects/subscriptions, and input-normalization/encoding mismatches where a persisted write can break subsequent reads.',
     ]),
   }),

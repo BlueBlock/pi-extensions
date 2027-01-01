@@ -2,6 +2,29 @@
 
 All notable changes to this repository will be documented in this file.
 
+## [1.2.0] - 2027-01-01
+
+### Two New Zero-Token Extensions & Major Reviewer/Bakeoff Upgrades
+
+- **New `pi-coding-guard` (`1.0.0`):**
+  - Zero-prompt-token, panel-free coding reliability guard (`coding-guard` composer menu pill with `shield-check` icon; 0 LLM tools, 0 rail panels).
+  - **Edit-mismatch nearest-lines rescue:** When `edit` fails on whitespace/line drift (including multi-edit arrays), identifies the first failing `oldText`, skips binary/oversized files, and appends a bounded numbered snippet directly to the tool error.
+  - **KV-cache-friendly shell log compactor:** Compacts `bash`/`powershell` outputs exceeding 10 KB while preserving head, highlighted error/failure/warning lines, and tail.
+  - **Opt-in `agent_before_settle` deterministic verify gate:** Loads `.pi/verify.json` or auto-detects lightweight checks (Node, .NET, Rust, Go, Python), toggled via `/coding-guard verify on|off`, `/coding-guard-verify-toggle`, or `PI_CODING_GUARD_VERIFY=1`, bounded to 2 consecutive retries per user turn with cross-platform process-tree abort on timeout or `session_shutdown`.
+- **New `pi-skill-adapter` (`1.0.0`):**
+  - Zero-prompt-token, panel-free on-demand skill auditor and converter (0 LLM tools, 0 rail panels).
+  - **`/audit-skills`:** Scans Pi, shared `.agents`, project `.agents`, Gemini/Antigravity, Claude Code, and Cursor skill roots (deduplicating identical directories), estimating per-turn baseline system-prompt token cost and flagging non-Pi tool references and broken cross-references.
+  - **`/adapt-skill [name-or-path]` & `/adapt-skill-apply <id>`:** Rewrites non-Pi tool references (`run_command`, `read_file`, `edit_file`, `write_file`, `invoke_subagent`, etc.) to Pi equivalents, flags unsupported harness directives, supports `disable-model-invocation: true` (0 baseline prompt tokens), contracts local home-directory paths to `~` in generated comments, and requires preview + confirmation in both PiChamber and plain Pi CLI.
+- **`pi-live-reviewer` (`1.2.0`):**
+  - **Cross-family auto-pick & model-rotation resilience:** Prioritizes separate-provider + different-family reviewer models (`extractModelFamily`), adds an explicit **`Auto (separate provider / family)`** option in **Configure…**, and automatically falls back to an available separate-provider model if a saved `reviewerModel` disappears from `modelRegistry`.
+  - **Strict auto-send mode & tightened language rules:** Added `autoSend: 'critical_and_warning'` alongside `critical_only` and `off` (with severity-accurate message headers), and tightened C# and TypeScript/JS lifecycle/security checklists in `lib/languages.js`.
+  - **Incremental follow-up diffing:** Automatic `turn_end` working reviews send only files whose diff changed since the prior completed review while preserving open findings on unchanged files (handling `# Omitted/Skipped Files` footers and focus-file reordering cleanly, and resetting automatically on branch/scope/config/rule changes or `/live-review clear`); manual `/live-review-now` and `/live-review-branch` always send full diffs.
+  - **Local defect ledger & rule promotion:** Logs anonymized defect metadata to `~/.pi/agent/metrics/reviewer-findings.jsonl` (`PI_LIVE_REVIEWER_METRICS=0` to opt out) with `/live-review-stats [days]` (`/live-review stats`), and wires `/live-review-promote <id>` + panel **Promote to rule** directly into `pi-decision-capture` via `pi.events` (`pi-decision-capture:open`).
+- **`pi-worktree-bakeoff` (`1.2.0`):**
+  - Added same-model **Config A/B** form fields (`profileB`: `same` | `no-mcp` | `no-skills` | `no-context-files` | `clean-minimal`, and `extraPromptB`: `--append-system-prompt`) within PiChamber's 12-field form limit (11 fields), and ignored literal `"auto"` in `live-reviewer-config.json` during `/bakeoff-judge` fallback resolution.
+- **Packaging & contract checks (`scripts/test.mjs`):**
+  - Updated root `@blueblock/pi-extensions` manifest to declare all 8 extensions, normalized sub-package names to match folder names, and enforced `pkg.name === dirName` in `scripts/test.mjs`.
+
 ## [1.1.2] - 2026-12-31
 
 ### PiChamber Host Icon Contract Fixes

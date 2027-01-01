@@ -66,6 +66,7 @@ export function buildReviewPrompt({
   scope = 'working',
   touchedFiles = [],
   includedFiles = [],
+  unchangedFiles = [],
   languageRules = DEFAULT_LANGUAGE_RULES,
   projectRules = '',
   triggerReason = 'turn_end',
@@ -148,6 +149,9 @@ export function buildReviewPrompt({
   else if (scope === 'staged') meta.push('Scope: staged');
   meta.push(`Trigger: ${triggerReason}`);
   if (touchedFiles.length > 0 && !isBranchReview) meta.push(`Recently modified: ${touchedFiles.slice(0, 12).join(', ')}`);
+  if (Array.isArray(unchangedFiles) && unchangedFiles.length > 0 && !isBranchReview) {
+    meta.push(`Incremental follow-up (unchanged previously reviewed: ${unchangedFiles.slice(0, 12).join(', ')})`);
+  }
   if (matchedPacks.length > 0) meta.push(`Language rules: ${matchedPacks.map((p) => p.label).join(', ')}`);
   if (cleanProjectRules) meta.push('Project rules: .pi/live-reviewer-rules.md');
   if (truncated) meta.push('Note: diff was capped to fit review budget.');
@@ -416,8 +420,15 @@ export function countBySeverity(findings) {
 export function formatFindingsForCoder(findings, { reviewerModel = '', autoSent = false } = {}) {
   const items = (findings || []).filter(Boolean);
   if (items.length === 0) return '';
+  const hasCritical = items.some((f) => normalizeSeverity(f.severity) === 'critical');
+  const hasWarning = items.some((f) => normalizeSeverity(f.severity) === 'warning');
+  const autoLabel = hasCritical && hasWarning
+    ? 'Auto-flagged Critical & Warning finding(s)'
+    : (hasWarning && !hasCritical
+      ? 'Auto-flagged Warning finding(s)'
+      : 'Auto-flagged Critical finding(s)');
   const header = autoSent
-    ? `[Live Reviewer — Auto-flagged Critical finding(s) from ${reviewerModel || 'shadow reviewer'}]`
+    ? `[Live Reviewer — ${autoLabel} from ${reviewerModel || 'shadow reviewer'}]`
     : `[Live Reviewer feedback from ${reviewerModel || 'shadow reviewer'}]`;
 
   const lines = [
@@ -483,8 +494,14 @@ export function createLiveReviewerMessageRenderer() {
         ? message.content.filter((b) => b?.type === 'text').map((b) => String(b.text || '')).join('\n')
         : '');
     const count = Array.isArray(details.findingIds) ? details.findingIds.length : 0;
+    const severities = Array.isArray(details.severities) ? details.severities.map((s) => normalizeSeverity(s)) : [];
+    const hasCrit = severities.length === 0 || severities.includes('critical');
+    const hasWarn = severities.includes('warning');
+    const autoTag = hasCrit && hasWarn
+      ? 'Auto-flagged Critical & Warning'
+      : (hasWarn && !hasCrit ? 'Auto-flagged Warning' : 'Auto-flagged Critical');
     const header = autoSent
-      ? `Live Reviewer · Auto-flagged Critical (${model}${count ? `, ${count}` : ''})`
+      ? `Live Reviewer · ${autoTag} (${model}${count ? `, ${count}` : ''})`
       : `Live Reviewer · Feedback (${model}${count ? `, ${count}` : ''})`;
 
     const expanded = options?.expanded !== false;

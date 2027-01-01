@@ -20,7 +20,10 @@ import * as path from 'node:path';
 import {
   VALID_REVIEW_SCOPES,
   collectWorkspaceDiff,
+  computePerFileDiffHashes,
   extractDiffHunk,
+  hashText,
+  narrowDiffToChangedFiles,
   normalizeRepoPath,
   normalizeReviewScope,
   sliceUtf8Bytes,
@@ -32,6 +35,13 @@ import {
   normalizeLanguageRules,
   parseLanguageRuleArgs,
 } from './lib/languages.js';
+import {
+  appendReviewLedgerEntry,
+  buildLedgerRecord,
+  formatLedgerStatsMarkdown,
+  getDefaultMetricsPath,
+  readReviewLedgerSummary,
+} from './lib/metrics.js';
 import { LIVE_REVIEWER_PANEL_HTML, compactPanelData } from './lib/panel-html.js';
 import {
   AutoSteerGuard,
@@ -66,11 +76,13 @@ export const DEFAULT_RUN_TIMEOUT_MS = 120_000;
 export const DEFAULT_DEBOUNCE_SEC = 6;
 export const MAX_PROJECT_RULES_BYTES = 4 * 1024;
 export const PROJECT_RULES_REL_PATH = path.join('.pi', 'live-reviewer-rules.md');
+const AUTO_MODEL_OPTION = 'Auto (separate provider / family)';
 const CUSTOM_MODEL_OPTION = 'Custom (enter below)';
 const SEPARATE_PROVIDER_SUFFIX = ' (separate provider)';
 
 const MUTATING_TOOLS = new Set(['edit', 'write', 'bash', 'powershell']);
 const FILE_EDIT_TOOLS = new Set(['edit', 'write']);
+const MODEL_PREFIX_NOISE = new Set(['swift', 'fast', 'local', 'chat', 'code', 'auto', 'open', 'the', 'hf']);
 
 function getPiChamber() {
   const api = globalThis.pichamber;
@@ -81,6 +93,23 @@ export function extractProvider(modelSpec) {
   const s = String(modelSpec || '').trim();
   const idx = s.indexOf('/');
   return idx > 0 ? s.slice(0, idx).toLowerCase() : '';
+}
+
+/**
+ * Extract a normalized model family key (e.g. `gpu-a/qwen-coder-32b` -> `qwen`,
+ * `gpu-b/llama-3.3-70b` -> `llama`) so reviewer auto-selection can prefer
+ * cross-family diversity across model rotations.
+ */
+export function extractModelFamily(modelSpec) {
+  const s = String(modelSpec || '').trim().toLowerCase();
+  const idx = s.indexOf('/');
+  const modelPart = idx > 0 ? s.slice(idx + 1) : s;
+  const tokens = modelPart.split(/[^a-z]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (MODEL_PREFIX_NOISE.has(tok) || tok.length < 2) continue;
+    return tok;
+  }
+  return tokens[0] || '';
 }
 
 function getActiveModelSpec(ctx) {
@@ -128,7 +157,10 @@ export function buildModelSelectOptions(ctx, currentModel = '') {
       same.push(spec);
     }
   }
-  const options = [...separate, ...same, CUSTOM_MODEL_OPTION];
+  const options = [...separate, ...same, AUTO_MODEL_OPTION, CUSTOM_MODEL_OPTION];
+  if (currentModel === 'auto') {
+    return { options, initialOption: AUTO_MODEL_OPTION, customInitial: '' };
+  }
   const matchedOption = currentModel
     ? options.find((opt) => stripModelOptionLabel(opt) === currentModel)
     : '';
@@ -143,6 +175,7 @@ export function buildModelSelectOptions(ctx, currentModel = '') {
 
 export function stripModelOptionLabel(option) {
   const clean = String(option || '').trim();
+  if (clean === AUTO_MODEL_OPTION) return 'auto';
   if (clean === CUSTOM_MODEL_OPTION) return '';
   if (clean.endsWith(SEPARATE_PROVIDER_SUFFIX)) {
     return clean.slice(0, -SEPARATE_PROVIDER_SUFFIX.length).trim();
@@ -153,17 +186,32 @@ export function stripModelOptionLabel(option) {
 /**
  * Discover a sensible alternate-provider model from Pi's configured models
  * (never hardcoding LAN IPs, hostnames, or provider names).
+ * Prioritizes separate provider + different model family for cross-family
+ * defect diversity and zero VRAM contention.
  */
 export function suggestReviewerModel(ctx, { requireDifferentProvider = false } = {}) {
   const activeSpec = getActiveModelSpec(ctx);
   const activeProvider = extractProvider(activeSpec);
+  const activeFamily = extractModelFamily(activeSpec);
   const unique = collectAvailableModelSpecs(ctx);
-  const diffProvider = unique.find((spec) => {
+
+  const diffProvider = unique.filter((spec) => {
     const p = extractProvider(spec);
     return p && activeProvider && p !== activeProvider;
   });
-  if (requireDifferentProvider) return diffProvider || '';
-  return diffProvider || unique.find((spec) => spec !== activeSpec) || '';
+  const diffProviderAndFamily = diffProvider.find((spec) => {
+    const fam = extractModelFamily(spec);
+    return fam && activeFamily && fam !== activeFamily;
+  });
+  if (diffProviderAndFamily) return diffProviderAndFamily;
+  if (diffProvider.length > 0) return diffProvider[0];
+  if (requireDifferentProvider) return '';
+
+  const diffModelDiffFamily = unique.find((spec) => {
+    const fam = extractModelFamily(spec);
+    return spec !== activeSpec && fam && activeFamily && fam !== activeFamily;
+  });
+  return diffModelDiffFamily || unique.find((spec) => spec !== activeSpec) || '';
 }
 
 function getDefaultConfigPath() {
@@ -176,7 +224,7 @@ async function loadSavedPreferences(configPath) {
     const raw = await fs.readFile(configPath, 'utf8');
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return {};
-    const autoSend = (parsed.autoSend === 'critical_only' || parsed.autoSend === 'off')
+    const autoSend = (parsed.autoSend === 'critical_only' || parsed.autoSend === 'critical_and_warning' || parsed.autoSend === 'off')
       ? parsed.autoSend
       : undefined;
     return {
@@ -208,7 +256,7 @@ async function savePreferences(configPath, prefs) {
       triggerMode: prefs.triggerMode === 'edit_debounced' ? 'edit_debounced' : 'turn_end',
       debounceSec: Math.min(60, Math.max(2, Math.round(Number(prefs.debounceSec) || DEFAULT_DEBOUNCE_SEC))),
       toolMode: prefs.toolMode === 'read_only_tools' ? 'read_only_tools' : 'diff_only',
-      autoSend: prefs.autoSend === 'off' ? 'off' : 'critical_only',
+      autoSend: (prefs.autoSend === 'off' || prefs.autoSend === 'critical_and_warning') ? prefs.autoSend : 'critical_only',
       languageRules: normalizeLanguageRules(prefs.languageRules),
     };
     await fs.writeFile(configPath, `${JSON.stringify(clean, null, 2)}\n`, 'utf8');
@@ -405,12 +453,17 @@ export function createLiveReviewerExtension({
   collectDiff = collectWorkspaceDiff,
   runReviewer = defaultRunReviewerProcess,
   configPath = getDefaultConfigPath(),
+  metricsPath = undefined,
   autoSteerCooldownMs = DEFAULT_AUTO_STEER_COOLDOWN_MS,
   maxConsecutiveAutoSteers = DEFAULT_MAX_CONSECUTIVE_AUTO_STEERS,
   runTimeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   panelThrottleMs = 200,
   now = () => Date.now(),
 } = {}) {
+  const defaultCfgPath = getDefaultConfigPath();
+  const effectiveMetricsPath = metricsPath !== undefined
+    ? metricsPath
+    : (configPath === defaultCfgPath ? getDefaultMetricsPath() : '');
   return function liveReviewerExtension(pi) {
     if (process.env[CHILD_RECURSION_ENV_KEY] === '1') return;
 
@@ -433,6 +486,11 @@ export function createLiveReviewerExtension({
     let progressSyncTimer = null;
     let turnHadMutation = false;
     let lastReviewedDiffHash = '';
+    let lastReviewedFileHashes = new Map();
+    let lastReviewedScope = '';
+    let lastReviewedBranch = '';
+    let lastReviewedGitRoot = '';
+    let lastReviewedConfigSig = '';
     let lastGitRoot = '';
     let reviewerModelAutoPicked = false;
     let userPausedThisSession = false;
@@ -804,6 +862,7 @@ export function createLiveReviewerExtension({
           details: {
             findingIds: items.map((f) => f.id),
             fingerprints: items.map((f) => f.fingerprint),
+            severities: items.map((f) => f.severity),
             autoSent,
             diffHash,
             reviewerModel: state.reviewerModel,
@@ -829,12 +888,13 @@ export function createLiveReviewerExtension({
     const queue = new SingleFlightReviewQueue({
       executor: async (job, signal) => {
         const prompt = buildReviewPrompt({
-          diffText: job.diff.diffText,
+          diffText: job.promptDiffText ?? job.diff.diffText,
           branch: job.diff.branch,
           baseRef: job.diff.baseRef,
           scope: job.scope,
           touchedFiles: job.touchedFiles,
-          includedFiles: job.diff.includedFiles,
+          includedFiles: job.promptFiles || job.diff.includedFiles,
+          unchangedFiles: job.unchangedFiles || [],
           languageRules: job.languageRules,
           projectRules: job.projectRules,
           triggerReason: job.reason,
@@ -875,8 +935,9 @@ export function createLiveReviewerExtension({
       },
       onComplete: (result, job) => {
         const parsed = parseReviewResponse(result.text);
+        const unchangedSet = new Set((job.unchangedFiles || []).map((f) => normalizeRepoPath(f).toLowerCase()));
         const newFpSet = new Set();
-        const mapped = parsed.findings.map((f) => {
+        const freshMapped = parsed.findings.map((f) => {
           newFpSet.add(f.fingerprint);
           return {
             ...f,
@@ -887,6 +948,27 @@ export function createLiveReviewerExtension({
             autoSent: autoGuard.autoSentFingerprints.has(f.fingerprint),
           };
         });
+
+        // On incremental follow-up reviews, preserve open findings from unchanged files
+        // that were intentionally omitted from the follow-up prompt so they are not
+        // falsely marked resolved.
+        const carriedOver = [];
+        if (job.narrowed && unchangedSet.size > 0) {
+          for (const [fp, prev] of previousFindingsByFp.entries()) {
+            const normFile = normalizeRepoPath(prev.file || '').toLowerCase();
+            if (normFile && unchangedSet.has(normFile) && !newFpSet.has(fp)) {
+              newFpSet.add(fp);
+              carriedOver.push({
+                ...prev,
+                delta: 'persisting',
+                dismissed: dismissedFingerprints.has(fp),
+                sent: autoGuard.sentFingerprints.has(fp),
+                autoSent: autoGuard.autoSentFingerprints.has(fp),
+              });
+            }
+          }
+        }
+        const mapped = [...freshMapped, ...carriedOver];
 
         const resolvedSinceLast = [];
         if (state.reviewCount > 0) {
@@ -902,12 +984,22 @@ export function createLiveReviewerExtension({
           }
         }
         previousFindingsByFp = new Map(mapped.map((f) => [f.fingerprint, f]));
+        lastReviewedFileHashes = job.nextFileHashes instanceof Map
+          ? job.nextFileHashes
+          : computePerFileDiffHashes(job.diff.diffText);
+        lastReviewedScope = job.scope || 'working';
+        lastReviewedBranch = job.diff?.branch || '';
+        lastReviewedGitRoot = job.diff?.gitRoot || '';
+        lastReviewedConfigSig = job.configSig || '';
 
         state.status = 'idle';
         state.lastError = '';
         state.currentTool = '';
         state.liveSteps = [];
-        state.summary = parsed.summary;
+        const activeCarriedCount = carriedOver.filter((f) => !f.dismissed).length;
+        state.summary = job.narrowed && activeCarriedCount > 0
+          ? `${parsed.summary} (incremental: ${activeCarriedCount} persisting in unchanged file${activeCarriedCount === 1 ? '' : 's'})`
+          : parsed.summary;
         state.findings = mapped;
         state.resolvedSinceLastReview = resolvedSinceLast;
         state.lastReviewedAt = now();
@@ -930,8 +1022,8 @@ export function createLiveReviewerExtension({
 
         const counts = countBySeverity(state.findings);
 
-        // Auto-send Critical (default: critical_only, guarded against ping-pong).
-        if (targetCtx && state.enabled && state.autoSend === 'critical_only') {
+        // Auto-send Critical (or Critical+Warning in strict mode, guarded against ping-pong).
+        if (targetCtx && state.enabled && (state.autoSend === 'critical_only' || state.autoSend === 'critical_and_warning')) {
           const decision = autoGuard.evaluate({
             mode: state.autoSend,
             diffHash: job.diffHash,
@@ -943,6 +1035,20 @@ export function createLiveReviewerExtension({
               diffHash: job.diffHash,
             });
           }
+        }
+
+        if (effectiveMetricsPath) {
+          void appendReviewLedgerEntry(effectiveMetricsPath, buildLedgerRecord({
+            ts: state.lastReviewedAt,
+            coderModel: getActiveModelSpec(targetCtx),
+            reviewerModel: job.reviewerModel,
+            scope: job.scope || 'working',
+            matchedLanguages: job.matchedLanguages || [],
+            durationMs: result.durationMs,
+            ttftMs: result.ttftMs,
+            resolvedCount: resolvedSinceLast.length,
+            findings: state.findings,
+          }));
         }
 
         // Plain Pi CLI notification when criticals appear and PiChamber panel is absent.
@@ -1032,19 +1138,53 @@ export function createLiveReviewerExtension({
       }
 
       const languageRules = normalizeLanguageRules(state.languageRules);
-      const matchedLanguages = detectMatchingLanguagePacks({
-        files: diff.includedFiles,
-        diffText: diff.diffText,
-        languageRules,
-      }).map((p) => p.shortLabel);
       const projectRules = await loadProjectRules([diff.gitRoot, cwd]);
       if (!activeCtx || (!force && !state.enabled)) {
         return 'cancelled_before_enqueue';
       }
 
+      const configSig = hashText(JSON.stringify([
+        state.reviewerModel,
+        state.thinkingLevel,
+        state.toolMode,
+        languageRules,
+        projectRules,
+      ]));
+
+      const canNarrow = !force
+        && !diff.truncated
+        && effectiveScope === 'working'
+        && lastReviewedScope === 'working'
+        && (diff.branch || '') === lastReviewedBranch
+        && (diff.gitRoot || '') === lastReviewedGitRoot
+        && configSig === lastReviewedConfigSig
+        && state.reviewCount > 0
+        && lastReviewedFileHashes.size > 0;
+      const narrowedInfo = canNarrow
+        ? narrowDiffToChangedFiles({ diffText: diff.diffText, previousFileHashes: lastReviewedFileHashes })
+        : {
+          diffText: diff.diffText,
+          narrowed: false,
+          changedFiles: diff.includedFiles,
+          unchangedFiles: [],
+          nextFileHashes: computePerFileDiffHashes(diff.diffText),
+        };
+
+      const matchedLanguages = detectMatchingLanguagePacks({
+        files: narrowedInfo.changedFiles.length > 0 ? narrowedInfo.changedFiles : diff.includedFiles,
+        diffText: narrowedInfo.diffText,
+        languageRules,
+      }).map((p) => p.shortLabel);
+
       return queue.enqueue({
         diffHash: scopedHash,
         diff,
+        promptDiffText: narrowedInfo.diffText,
+        promptFiles: narrowedInfo.changedFiles,
+        unchangedFiles: narrowedInfo.unchangedFiles,
+        narrowed: narrowedInfo.narrowed,
+        nextFileHashes: narrowedInfo.nextFileHashes,
+        configSig,
         scope: effectiveScope,
         cwd,
         reason,
@@ -1066,7 +1206,7 @@ export function createLiveReviewerExtension({
       const suggested = state.reviewerModel || suggestReviewerModel(targetCtx);
 
       if (pichamber?.form) {
-        const selectInfo = buildModelSelectOptions(targetCtx, suggested);
+        const selectInfo = buildModelSelectOptions(targetCtx, reviewerModelAutoPicked ? 'auto' : suggested);
         const fields = [
           {
             id: 'enabled',
@@ -1145,9 +1285,9 @@ export function createLiveReviewerExtension({
           },
           {
             id: 'autoSend',
-            label: 'Feedback delivery (critical_only = auto-send Criticals)',
+            label: 'Feedback delivery (auto-send Critical or Crit+Warn)',
             type: 'select',
-            options: ['critical_only', 'off'],
+            options: ['critical_only', 'critical_and_warning', 'off'],
             initial: state.autoSend,
           },
         ];
@@ -1157,19 +1297,28 @@ export function createLiveReviewerExtension({
 
         const customSpec = String(values.customReviewerModel || '').trim();
         const selectedSpec = stripModelOptionLabel(values.reviewerModel);
-        state.reviewerModel = customSpec || selectedSpec;
+        const chosenSpec = customSpec || selectedSpec;
         state.defaultEnabled = values.defaultEnabled !== 'false';
         state.thinkingLevel = normalizeThinkingLevel(values.thinkingLevel);
         state.scope = normalizeReviewScope(values.scope);
         state.triggerMode = values.triggerMode === 'edit_debounced' ? 'edit_debounced' : 'turn_end';
         state.debounceSec = Math.min(60, Math.max(2, Math.round(Number(values.debounceSec) || DEFAULT_DEBOUNCE_SEC)));
         state.toolMode = values.toolMode === 'read_only_tools' ? 'read_only_tools' : 'diff_only';
-        state.autoSend = values.autoSend === 'off' ? 'off' : 'critical_only';
-        state.enabled = values.enabled === 'true' && Boolean(state.reviewerModel);
-        reviewerModelAutoPicked = false;
+        state.autoSend = (values.autoSend === 'off' || values.autoSend === 'critical_and_warning') ? values.autoSend : 'critical_only';
+        if (chosenSpec === 'auto') {
+          reviewerModelAutoPicked = true;
+          state.reviewerModel = suggestReviewerModel(targetCtx, { requireDifferentProvider: true })
+            || suggestReviewerModel(targetCtx)
+            || '';
+          state.enabled = values.enabled === 'true' && Boolean(state.reviewerModel);
+        } else {
+          reviewerModelAutoPicked = false;
+          state.reviewerModel = chosenSpec;
+          state.enabled = values.enabled === 'true' && Boolean(state.reviewerModel);
+        }
         userPausedThisSession = !state.enabled;
       } else {
-        const enteredModel = await targetCtx.ui?.input?.('Reviewer model ID (provider/model-id)', suggested);
+        const enteredModel = await targetCtx.ui?.input?.('Reviewer model ID (provider/model-id or "auto")', reviewerModelAutoPicked ? 'auto' : suggested);
         if (enteredModel === undefined) return false;
         const model = String(enteredModel || '').trim();
         if (!model) {
@@ -1178,16 +1327,26 @@ export function createLiveReviewerExtension({
         }
         const chosenTrigger = await targetCtx.ui?.select?.('Review trigger mode', ['turn_end', 'edit_debounced']);
         if (chosenTrigger) state.triggerMode = chosenTrigger === 'edit_debounced' ? 'edit_debounced' : 'turn_end';
-        const chosenAuto = await targetCtx.ui?.select?.('Feedback delivery', ['critical_only', 'off']);
-        if (chosenAuto) state.autoSend = chosenAuto === 'off' ? 'off' : 'critical_only';
-        state.reviewerModel = model;
-        state.enabled = enableAfterSave ? true : state.enabled;
-        reviewerModelAutoPicked = false;
+        const chosenAuto = await targetCtx.ui?.select?.('Feedback delivery', ['critical_only', 'critical_and_warning', 'off']);
+        if (chosenAuto) state.autoSend = (chosenAuto === 'off' || chosenAuto === 'critical_and_warning') ? chosenAuto : 'critical_only';
+        if (model.toLowerCase() === 'auto') {
+          reviewerModelAutoPicked = true;
+          state.reviewerModel = suggestReviewerModel(targetCtx, { requireDifferentProvider: true })
+            || suggestReviewerModel(targetCtx)
+            || '';
+        } else {
+          reviewerModelAutoPicked = false;
+          state.reviewerModel = model;
+        }
+        state.enabled = enableAfterSave ? Boolean(state.reviewerModel) : state.enabled;
         userPausedThisSession = !state.enabled;
       }
 
       broadcastReviewerModel();
-      await savePreferences(configPath, state);
+      await savePreferences(configPath, {
+        ...state,
+        reviewerModel: reviewerModelAutoPicked ? 'auto' : state.reviewerModel,
+      });
       if (!state.enabled) {
         clearDebounce();
         queue.cancelAll('disabled');
@@ -1334,6 +1493,11 @@ export function createLiveReviewerExtension({
       previousFindingsByFp = new Map();
       turnHadMutation = false;
       lastReviewedDiffHash = '';
+      lastReviewedFileHashes = new Map();
+      lastReviewedScope = '';
+      lastReviewedBranch = '';
+      lastReviewedGitRoot = '';
+      lastReviewedConfigSig = '';
       lastGitRoot = '';
       reviewerModelAutoPicked = false;
       userPausedThisSession = false;
@@ -1363,10 +1527,23 @@ export function createLiveReviewerExtension({
       state.autoSend = saved.autoSend ?? 'critical_only';
       state.languageRules = normalizeLanguageRules(saved.languageRules);
 
-      if (saved.reviewerModel) {
-        state.reviewerModel = saved.reviewerModel;
+      const availableSpecs = collectAvailableModelSpecs(ctx);
+      const savedModel = String(saved.reviewerModel || '').trim();
+      const savedIsAuto = !savedModel || savedModel.toLowerCase() === 'auto';
+      const rotatedFallback = (!savedIsAuto && availableSpecs.length > 0 && !availableSpecs.includes(savedModel))
+        ? suggestReviewerModel(ctx, { requireDifferentProvider: true })
+        : '';
+
+      if (!savedIsAuto && !rotatedFallback) {
+        state.reviewerModel = savedModel;
         reviewerModelAutoPicked = false;
         state.enabled = state.defaultEnabled;
+        broadcastReviewerModel();
+      } else if (rotatedFallback) {
+        state.reviewerModel = rotatedFallback;
+        reviewerModelAutoPicked = true;
+        state.enabled = state.defaultEnabled;
+        state.summary = `Auto-selected ${rotatedFallback} (saved reviewer "${savedModel}" is no longer available).`;
         broadcastReviewerModel();
       } else {
         state.reviewerModel = '';
@@ -1443,10 +1620,31 @@ export function createLiveReviewerExtension({
       }
     });
 
+    const showStats = async (ctx, rawDays = '') => {
+      const targetCtx = ctx || activeCtx;
+      if (!targetCtx) return;
+      const days = Math.max(1, Math.min(365, Math.round(Number(String(rawDays || '').trim()) || 30)));
+      const summary = await readReviewLedgerSummary(effectiveMetricsPath, { days, now: now() });
+      const text = formatLedgerStatsMarkdown(summary);
+      const pichamber = getPiChamber();
+      if (typeof pichamber?.card === 'function') {
+        try {
+          await pichamber.card(targetCtx, {
+            id: `live-reviewer-stats-${days}d`,
+            title: `Live Reviewer Local Ledger (${days}d)`,
+            component: 'markdown',
+            props: { body: text },
+          });
+          return;
+        } catch {}
+      }
+      targetCtx.ui?.notify?.(text, 'info');
+    };
+
     // --- Slash commands (for CLI and PiChamber panel/control buttons) ---
 
     pi.registerCommand('live-review', {
-      description: 'Configure or control async shadow reviewer (/live-review [on|off|now|branch|staged|working|rules|status|clear])',
+      description: 'Configure or control async shadow reviewer (/live-review [on|off|now|branch|staged|working|rules|stats|status|clear])',
       handler: async (args, ctx) => {
         activeCtx = ctx || activeCtx;
         const raw = String(args || '').trim();
@@ -1455,6 +1653,10 @@ export function createLiveReviewerExtension({
         const rest = spaceIdx >= 0 ? raw.slice(spaceIdx + 1).trim() : '';
         if (sub === 'rules') {
           await openRulesForm(activeCtx, rest);
+          return;
+        }
+        if (sub === 'stats') {
+          await showStats(activeCtx, rest);
           return;
         }
         if (sub === 'branch') {
@@ -1498,6 +1700,13 @@ export function createLiveReviewerExtension({
           state.resolvedSinceLastReview = [];
           state.summary = '';
           state.lastError = '';
+          previousFindingsByFp = new Map();
+          lastReviewedDiffHash = '';
+          lastReviewedFileHashes = new Map();
+          lastReviewedScope = '';
+          lastReviewedBranch = '';
+          lastReviewedGitRoot = '';
+          lastReviewedConfigSig = '';
           await syncUi(activeCtx);
           return;
         }
@@ -1695,6 +1904,55 @@ export function createLiveReviewerExtension({
         } catch (error) {
           activeCtx.ui?.notify?.(`Failed to update ${PROJECT_RULES_REL_PATH}: ${error?.message || error}`, 'error');
         }
+      },
+    });
+
+    pi.registerCommand('live-review-promote', {
+      description: 'Promote a live-reviewer finding to an AGENTS.md rule via pi-decision-capture',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        const target = String(args || '').trim();
+        const finding = state.findings.find((f) => f.id === target);
+        if (!finding) {
+          activeCtx.ui?.notify?.('Finding not found to promote.', 'warning');
+          return;
+        }
+        const prefill = {
+          format: 'rule',
+          status: 'Accepted',
+          title: String(finding.title || 'Coding invariant').slice(0, 96),
+          why: [
+            finding.detail || finding.title,
+            finding.file ? `Caught in ${finding.file}${finding.line ? `:${finding.line}` : ''} by ${state.reviewerModel || 'live-reviewer'}.` : '',
+          ].filter(Boolean).join(' '),
+          alternative: finding.fix || 'Enforce this invariant and add a regression test.',
+          revisitTrigger: 'Re-evaluate after upgrading coding models or changing repository conventions.',
+        };
+        let handled = false;
+        try {
+          pi?.events?.emit?.('pi-decision-capture:open', {
+            ctx: activeCtx,
+            prefill,
+            ack: () => { handled = true; },
+          });
+        } catch {}
+        if (!handled) {
+          if (typeof activeCtx?.ui?.setEditorText === 'function') {
+            activeCtx.ui.setEditorText(`/capture ${prefill.title}`);
+          }
+          activeCtx.ui?.notify?.(
+            `pi-decision-capture listener unavailable; rule candidate:\n# ${prefill.title}\n- Why: ${prefill.why}\n- Rule: ${prefill.alternative}`,
+            'info',
+          );
+        }
+      },
+    });
+
+    pi.registerCommand('live-review-stats', {
+      description: 'Show local model-stamped live-reviewer defect statistics (/live-review-stats [days])',
+      handler: async (args, ctx) => {
+        activeCtx = ctx || activeCtx;
+        await showStats(activeCtx, args);
       },
     });
 

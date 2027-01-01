@@ -15,6 +15,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  VALID_HARNESS_PROFILES,
   applyBakeoffJsonEvent,
   buildBakeoffPrompt,
   buildJudgePrompt,
@@ -23,6 +24,7 @@ import {
   extractProvider,
   finalizeContenderMetrics,
   formatCliBakeoffSummary,
+  getHarnessProfileArgs,
   resolveExecutionMode,
   slugifyTask,
 } from './lib/bakeoff.js';
@@ -103,7 +105,8 @@ async function readSavedReviewerModelFallback() {
     const agentDir = String(process.env.PI_CODING_AGENT_DIR || '').trim() || path.join(os.homedir(), '.pi', 'agent');
     const raw = await fs.readFile(path.join(agentDir, 'live-reviewer-config.json'), 'utf8');
     const parsed = JSON.parse(raw);
-    return typeof parsed?.reviewerModel === 'string' ? parsed.reviewerModel.trim() : '';
+    const model = typeof parsed?.reviewerModel === 'string' ? parsed.reviewerModel.trim() : '';
+    return model && model.toLowerCase() !== 'auto' ? model : '';
   } catch {
     return '';
   }
@@ -112,6 +115,8 @@ async function readSavedReviewerModelFallback() {
 function defaultRunContenderAgent({
   model,
   thinking = 'default',
+  harnessProfile = 'same',
+  extraPrompt = '',
   prompt,
   cwd,
   signal,
@@ -129,7 +134,9 @@ function defaultRunContenderAgent({
       '--no-extensions',
       ...getModelExtensionArgs(model),
       ...getThinkingArgs(thinking),
-      ...(noTools ? ['--no-tools', '--no-skills', '--no-mcp', '--no-prompt-templates'] : []),
+      ...(noTools
+        ? ['--no-tools', '--no-skills', '--no-mcp', '--no-prompt-templates']
+        : getHarnessProfileArgs(harnessProfile, extraPrompt)),
       '--model', model,
     ];
 
@@ -489,6 +496,8 @@ export function createWorktreeBakeoffExtension({
       const outcome = await runContenderAgent({
         model: contender.model,
         thinking: contender.thinking,
+        harnessProfile: contender.harnessProfile,
+        extraPrompt: contender.extraPrompt,
         prompt,
         cwd: contender.worktreePath,
         signal,
@@ -675,6 +684,8 @@ export function createWorktreeBakeoffExtension({
       let modelB = '';
       let thinkingA = 'default';
       let thinkingB = 'default';
+      let profileB = 'same';
+      let extraPromptB = '';
       let task = String(initialTask || '').trim();
       let verifyCmd = projectCfg.verifyCmd || '';
       let setupCmd = projectCfg.setupCmd || '';
@@ -700,12 +711,16 @@ export function createWorktreeBakeoffExtension({
           { id: 'bootstrap', label: 'Bootstrap worktree deps (link node_modules/.venv)', type: 'select', options: ['none', 'link-deps'], initial: bootstrapMode || 'none' },
           { id: 'executionMode', label: 'Execution mode (auto = parallel on different providers)', type: 'select', options: ['auto', 'parallel', 'sequential'], initial: 'auto' },
           { id: 'timeoutSec', label: 'Per-model timeout (seconds)', type: 'number', min: 30, max: 1800, initial: String(DEFAULT_CONTENDER_TIMEOUT_SEC) },
+          { id: 'profileB', label: 'Model B harness flags (optional Config A/B)', type: 'select', options: [...VALID_HARNESS_PROFILES], initial: 'same' },
+          { id: 'extraPromptB', label: 'Model B extra prompt / AGENTS file (optional Config A/B)', type: 'text', placeholder: 'path/to/AGENTS.md or inline rule', initial: '' },
         ]);
         if (!values) return;
         modelA = String(values.modelA || '').trim();
         modelB = String(values.modelB || '').trim();
         thinkingA = normalizeThinkingLevel(values.thinkingA);
         thinkingB = normalizeThinkingLevel(values.thinkingB);
+        profileB = VALID_HARNESS_PROFILES.includes(String(values.profileB || '').trim()) ? String(values.profileB).trim() : 'same';
+        extraPromptB = String(values.extraPromptB || '').trim();
         task = String(values.task || '').trim();
         verifyCmd = String(values.verifyCmd || '').trim();
         bootstrapMode = values.bootstrap === 'link-deps' ? 'link-deps' : 'none';
@@ -763,7 +778,7 @@ export function createWorktreeBakeoffExtension({
       }
 
       const contenderA = createContenderState({ slot: 'a', model: modelA, thinking: thinkingA, worktreePath: wtA });
-      const contenderB = createContenderState({ slot: 'b', model: modelB, thinking: thinkingB, worktreePath: wtB });
+      const contenderB = createContenderState({ slot: 'b', model: modelB, thinking: thinkingB, harnessProfile: profileB, extraPrompt: extraPromptB, worktreePath: wtB });
 
       if (bootstrapMode === 'link-deps' && typeof gitOps.bootstrapWorktreeDeps === 'function') {
         const linkDirs = projectCfg.linkDirs?.length > 0 ? projectCfg.linkDirs : undefined;

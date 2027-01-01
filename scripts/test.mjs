@@ -167,6 +167,9 @@ for (const dirName of extDirs) {
     throw new Error(`Missing or empty per-extension README: extensions/${dirName}/README.md`);
   }
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  if (pkg.name !== dirName) {
+    throw new Error(`extensions/${dirName}/package.json name must match folder name "${dirName}" (got "${pkg.name}").`);
+  }
   if (pkg.type !== 'module') {
     throw new Error(`extensions/${dirName}/package.json must set "type": "module".`);
   }

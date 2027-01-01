@@ -545,7 +545,7 @@ test('PiChamber mode uses form initial values, confirms apply-branch/discard, an
     for (const fn of handlers.get('session_start') || []) await fn({}, ctx);
     await registered.get('bakeoff').handler('', ctx);
 
-    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length === 9);
+    assert.ok(Array.isArray(formFieldsSeen) && formFieldsSeen.length === 11);
     for (const f of formFieldsSeen) {
       assert.equal('defaultValue' in f, false, `form field ${f.id} must use initial, not defaultValue`);
     }
@@ -772,5 +772,123 @@ test('supports Judge A vs B reusing live-reviewer model via pi.events, Capture W
     assert.match(adrHandoffs[0].why, /Winner: Model B/);
   } finally {
     globalThis.pichamber = savedPiChamber;
+  }
+});
+
+test('supports same-model Config A/B harness flags, extraPromptB forwarding, and skips "auto" live-reviewer config on judge fallback', async () => {
+  const { getHarnessProfileArgs, createContenderState } = await import('./lib/bakeoff.js');
+  assert.deepEqual(getHarnessProfileArgs('same', ''), []);
+  assert.deepEqual(getHarnessProfileArgs('no-mcp', ''), ['--no-mcp']);
+  assert.deepEqual(getHarnessProfileArgs('clean-minimal', 'Always bound readBody'), [
+    '--no-mcp',
+    '--no-skills',
+    '--append-system-prompt',
+    'Always bound readBody',
+  ]);
+  const st = createContenderState({
+    slot: 'b',
+    model: 'gpu-a/coder',
+    harnessProfile: 'clean-minimal',
+    extraPrompt: 'AGENTS-v2.md',
+  });
+  assert.equal(st.label, 'Model B [clean-minimal, +prompt]');
+
+  // When live-reviewer-config.json stores "reviewerModel": "auto", /bakeoff-judge must NOT pass "--model auto".
+  const savedPiChamber = globalThis.pichamber;
+  const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const tmpAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-bakeoff-auto-'));
+  const modelsCalled = [];
+  globalThis.pichamber = {
+    apiVersion: 1,
+    panel: async () => {},
+    card: async () => {},
+    form: async () => ({
+      modelA: 'gpu-a/coder',
+      modelB: 'gpu-b/coder',
+      thinkingA: 'default',
+      thinkingB: 'default',
+      task: 'Compare configs',
+      verifyCmd: '',
+      bootstrap: 'none',
+      executionMode: 'sequential',
+      timeoutSec: '120',
+      profileB: 'clean-minimal',
+      extraPromptB: 'Stay concise',
+    }),
+  };
+  try {
+    process.env.PI_CODING_AGENT_DIR = tmpAgentDir;
+    await fs.writeFile(path.join(tmpAgentDir, 'live-reviewer-config.json'), JSON.stringify({ reviewerModel: 'auto' }), 'utf8');
+
+    const commands = new Map();
+    const handlers = new Map();
+    const fakePi = {
+      on: (ev, fn) => {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      registerCommand: (n, d) => commands.set(n, d),
+    };
+    const ext = createWorktreeBakeoffExtension({
+      gitOps: {
+        inspectGitRepo: async () => ({
+          isGitRepo: true,
+          hasHead: true,
+          repoRoot: tmpAgentDir,
+          baseCommit: '1234567890abcdef',
+          baseBranch: 'main',
+          dirtyCount: 0,
+          untrackedCount: 0,
+        }),
+        loadBakeoffProjectConfig: async () => ({}),
+        createTempWorktree: async ({ slot }) => path.join(os.tmpdir(), 'pi-bakeoff', `auto-${slot}`),
+        captureWorktreeDiff: async () => ({
+          hasChanges: true,
+          files: [{ file: 'a.js', insertions: 1, deletions: 0 }],
+          insertions: 1,
+          deletions: 0,
+          text: 'diff --git a/a.js b/a.js\n+1;',
+          truncated: false,
+          byteLength: 30,
+        }),
+        applyWinnerAsBranch: async () => ({ branchName: 'bakeoff/x-a', commitSha: 'abcdef123456' }),
+        applyWinnerAsPatch: async () => ({ patchBytes: 30 }),
+        removeWorktreeSafe: async () => ({ removed: true, pruned: true }),
+        sweepOrphanWorktrees: async () => ({ sweptCount: 0, sweptPaths: [] }),
+      },
+      runContenderAgent: async ({ model, harnessProfile, extraPrompt, noTools, onEvent }) => {
+        modelsCalled.push({ model, harnessProfile, extraPrompt, noTools: Boolean(noTools) });
+        onEvent(JSON.stringify({
+          type: 'message_end',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        }), 10);
+        return { status: 'done', error: '', totalMs: 20 };
+      },
+    });
+    ext(fakePi);
+    const ctx = {
+      cwd: tmpAgentDir,
+      model: { provider: 'gpu-a', id: 'coder' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'coder' },
+          { provider: 'gpu-b', id: 'coder' },
+          { provider: 'gpu-c', id: 'judge' },
+        ],
+      },
+      ui: { notify: () => {}, setStatus: () => {}, confirm: async () => true },
+    };
+    for (const fn of handlers.get('session_start') || []) await fn({}, ctx);
+    await commands.get('bakeoff').handler('', ctx);
+    assert.equal(modelsCalled[1].harnessProfile, 'clean-minimal');
+    assert.equal(modelsCalled[1].extraPrompt, 'Stay concise');
+
+    await commands.get('bakeoff-judge').handler('', ctx);
+    assert.equal(modelsCalled[2].model, 'gpu-c/judge', 'Judge fallback must ignore literal "auto" saved in live-reviewer-config.json');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+    await fs.rm(tmpAgentDir, { recursive: true, force: true });
   }
 });

@@ -28,6 +28,12 @@ import {
   parseLanguageRuleArgs,
 } from './lib/languages.js';
 import { LIVE_REVIEWER_PANEL_HTML, compactPanelData } from './lib/panel-html.js';
+import {
+  appendReviewLedgerEntry,
+  buildLedgerRecord,
+  formatLedgerStatsMarkdown,
+  readReviewLedgerSummary,
+} from './lib/metrics.js';
 import { AutoSteerGuard, SingleFlightReviewQueue } from './lib/queue.js';
 import {
   applyPiJsonEvent,
@@ -1803,6 +1809,298 @@ test('supports staged & Pre-PR branch scopes, diff hunk extraction, model dropdo
     assert.equal(smUsages[0][0], 'test-kind');
     assert.equal(smUsages[0][1], 'prov');
     assert.equal(smUsages[0][2], 'mod');
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('model-rotation resilience: cross-family auto-pick, rotated fallback, critical_and_warning, local ledger, and end-to-end promote to rule', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-rot-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const ledgerPath = path.join(tmpDir, 'metrics', 'reviewer-findings.jsonl');
+  const panels = [];
+  const cards = [];
+  const formsSeen = [];
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async (_ctx, p) => { panels.push(p); },
+    card: async (_ctx, c) => { cards.push(c); },
+    form: async (_ctx, title, fields) => {
+      formsSeen.push({ title, fields });
+      if (title === 'Live Reviewer Settings') {
+        const out = {};
+        for (const f of fields) out[f.id] = f.initial;
+        return out;
+      }
+      return null;
+    },
+  };
+
+  try {
+    const { extractModelFamily } = await import('./index.js');
+    const { default: decisionCaptureExtension } = await import('../pi-decision-capture/index.js');
+    assert.equal(extractModelFamily('gpu-c/llama-3.3-70b'), 'llama');
+    assert.equal(extractModelFamily('gpu-b/swift-qwen-coder-32b'), 'qwen');
+
+    const multiCtx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'qwen-coder-32b' },
+      modelRegistry: {
+        getAvailable: () => [
+          { provider: 'gpu-a', id: 'qwen-coder-32b' },
+          { provider: 'gpu-b', id: 'qwen-coder-14b' },
+          { provider: 'gpu-c', id: 'llama-3.3-70b' },
+        ],
+      },
+      sessionManager: { getSessionId: () => 'sess-rot', getSessionFile: () => 'sess-rot.jsonl' },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+    assert.equal(suggestReviewerModel(multiCtx, { requireDifferentProvider: true }), 'gpu-c/llama-3.3-70b');
+
+    await fs.writeFile(cfgPath, JSON.stringify({
+      reviewerModel: 'old-gpu/retired-model',
+      autoSend: 'critical_and_warning',
+      defaultEnabled: true,
+    }), 'utf8');
+
+    const eventBus = new Map();
+    const sharedEvents = {
+      on: (ch, fn) => {
+        if (!eventBus.has(ch)) eventBus.set(ch, []);
+        eventBus.get(ch).push(fn);
+      },
+      emit: (ch, data) => {
+        for (const fn of eventBus.get(ch) || []) fn(data);
+      },
+    };
+    const fakePi = createFakePi();
+    fakePi.events = sharedEvents;
+    const capturePi = createFakePi();
+    capturePi.events = sharedEvents;
+    decisionCaptureExtension(capturePi);
+
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      metricsPath: ledgerPath,
+      autoSteerCooldownMs: 0,
+      collectDiff: async () => ({
+        diffText: 'diff --git a/server.mjs b/server.mjs\n+async function readBody(req) {}',
+        diffHash: 'rot-dh-1',
+        includedFiles: ['server.mjs'],
+        skippedFiles: [],
+        truncated: false,
+        byteLength: 64,
+        totalRawBytes: 64,
+        isGitRepo: true,
+        branch: 'main',
+      }),
+      runReviewer: async () => ({
+        text: JSON.stringify({
+          summary: 'Found unbounded body warning',
+          findings: [
+            { severity: 'warning', file: 'server.mjs', line: 1, title: 'Unbounded readBody DoS', detail: 'No 413 cap', fix: 'Enforce maxBodyBytes' },
+          ],
+        }),
+        durationMs: 42,
+        ttftMs: 12,
+        inputTokens: 80,
+        outputTokens: 20,
+        totalTokens: 100,
+        tokPerSec: 80,
+      }),
+    });
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, multiCtx);
+    const initPanel = panels[panels.length - 1].body.data;
+    assert.equal(initPanel.reviewerModel, 'gpu-c/llama-3.3-70b');
+    assert.equal(initPanel.autoSend, 'critical_and_warning');
+
+    // Opening Configure while auto-picked must keep 'Auto' selected and persist 'auto'.
+    await fakePi.commands.get('live-review-config').handler('', multiCtx);
+    const cfgForm = formsSeen.find((f) => f.title === 'Live Reviewer Settings');
+    assert.ok(cfgForm);
+    assert.equal(cfgForm.fields.find((f) => f.id === 'reviewerModel').initial, 'Auto (separate provider / family)');
+    const savedAfterCfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    assert.equal(savedAfterCfg.reviewerModel, 'auto');
+
+    await fakePi.commands.get('live-review-now').handler('', multiCtx);
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(fakePi.sentMessages.length, 1);
+    assert.match(fakePi.sentMessages[0].msg.content, /Auto-flagged Warning finding\(s\)/);
+    assert.match(fakePi.sentMessages[0].msg.content, /Unbounded readBody DoS/);
+
+    const summary = await readReviewLedgerSummary(ledgerPath, { days: 30 });
+    assert.equal(summary.reviewCount, 1);
+    assert.equal(summary.warningFindings, 1);
+    assert.equal(summary.coderBreakdown[0].model, 'gpu-a/qwen-coder-32b');
+    assert.match(formatLedgerStatsMarkdown(summary), /Unbounded readBody DoS/);
+
+    await fakePi.commands.get('live-review-stats').handler('14', multiCtx);
+    assert.ok(cards.some((c) => c.id === 'live-reviewer-stats-14d'));
+
+    // Promote to rule opens real pi-decision-capture form via { ctx, prefill, ack }.
+    const fid = panels[panels.length - 1].body.data.findings[0].id;
+    await fakePi.commands.get('live-review-promote').handler(fid, multiCtx);
+    await new Promise((r) => setTimeout(r, 15));
+    const captureForm = formsSeen.find((f) => f.title === 'Capture decision');
+    assert.ok(captureForm, 'live-review-promote must open pi-decision-capture form');
+    assert.equal(captureForm.fields.find((f) => f.id === 'format').initial, 'rule');
+    assert.match(captureForm.fields.find((f) => f.id === 'title').initial, /Unbounded readBody DoS/);
+
+    await appendReviewLedgerEntry(ledgerPath, buildLedgerRecord({
+      coderModel: 'gpu-d/deepseek-coder-v2',
+      reviewerModel: 'gpu-b/qwen-coder-14b',
+      findings: [{ severity: 'warning', fingerprint: 'fp-x', file: 'server.mjs', title: 'Unbounded readBody DoS' }],
+    }));
+    const multiSummary = await readReviewLedgerSummary(ledgerPath, { days: 30 });
+    assert.equal(multiSummary.topRecurring[0].distinctCoders, 2);
+  } finally {
+    globalThis.pichamber = savedPiChamber;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('incremental follow-up diff narrows cleanly across skipped-file footers, focus reorders, branch switches, and /live-review clear', async () => {
+  const savedPiChamber = globalThis.pichamber;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-lr-inc-'));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+  const panels = [];
+  const promptsSeen = [];
+
+  globalThis.pichamber = {
+    apiVersion: 1,
+    control: async () => {},
+    panel: async (_ctx, p) => { panels.push(p); },
+  };
+
+  try {
+    await fs.writeFile(cfgPath, JSON.stringify({
+      reviewerModel: 'gpu-b/rev',
+      autoSend: 'off',
+      defaultEnabled: true,
+    }), 'utf8');
+
+    const fileA = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n+const a = 1;';
+    const fileB1 = 'diff --git a/b.js b/b.js\n--- a/b.js\n+++ b/b.js\n@@ -1 +1 @@\n+const b = eval(x);';
+    const fileB2 = 'diff --git a/b.js b/b.js\n--- a/b.js\n+++ b/b.js\n@@ -1 +1 @@\n+const b = Number(x);';
+    const skippedFooter = '# Omitted/Skipped Files\n- package-lock.json (skipped lock/minified/binary)';
+
+    let round = 0;
+    let currentBranch = 'main';
+    const fakePi = createFakePi();
+    const ext = createLiveReviewerExtension({
+      configPath: cfgPath,
+      metricsPath: '',
+      collectDiff: async () => {
+        round += 1;
+        // Round 2 flips section order (b.js before a.js) while keeping # Omitted/Skipped Files at the end!
+        const diffText = round === 1
+          ? `${fileA}\n\n${fileB1}\n\n${skippedFooter}`
+          : `${fileB2}\n\n${fileA}\n\n${skippedFooter}`;
+        return {
+          diffText,
+          diffHash: `inc-dh-${round}`,
+          includedFiles: ['a.js', 'b.js'],
+          skippedFiles: ['package-lock.json (skipped lock/minified/binary)'],
+          truncated: false,
+          byteLength: diffText.length,
+          totalRawBytes: diffText.length,
+          isGitRepo: true,
+          branch: currentBranch,
+          gitRoot: tmpDir,
+        };
+      },
+      runReviewer: async ({ prompt }) => {
+        promptsSeen.push(prompt);
+        if (promptsSeen.length === 1) {
+          return {
+            text: JSON.stringify({
+              summary: 'Two findings',
+              findings: [
+                { severity: 'warning', file: 'a.js', line: 1, title: 'Unchanged file warning', detail: 'In a.js', fix: 'Fix a.js' },
+                { severity: 'critical', file: 'b.js', line: 1, title: 'Eval bug in b.js', detail: 'In b.js', fix: 'Fix b.js' },
+              ],
+            }),
+            durationMs: 30,
+            ttftMs: 10,
+            inputTokens: 100,
+            outputTokens: 20,
+            totalTokens: 120,
+            tokPerSec: 80,
+          };
+        }
+        return {
+          text: JSON.stringify({ summary: 'b.js is now clean', findings: [] }),
+          durationMs: 15,
+          ttftMs: 5,
+          inputTokens: 40,
+          outputTokens: 10,
+          totalTokens: 50,
+          tokPerSec: 80,
+        };
+      },
+    });
+
+    const ctx = {
+      cwd: tmpDir,
+      model: { provider: 'gpu-a', id: 'coder' },
+      sessionManager: { getSessionId: () => 's-inc', getSessionFile: () => 's-inc.jsonl' },
+      isIdle: () => true,
+      ui: { notify: () => {}, setStatus: () => {} },
+    };
+
+    ext(fakePi);
+    await fakePi.emit('session_start', {}, ctx);
+
+    // Round 1 (turn_end): full diff with both a.js and b.js
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'b.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(promptsSeen.length, 1);
+    assert.match(promptsSeen[0], /diff --git a\/a\.js b\/a\.js/);
+    assert.match(promptsSeen[0], /diff --git a\/b\.js b\/b\.js/);
+
+    // Round 2 (automatic turn_end): order flipped + skipped footer present -> a.js STILL omitted, finding PRESERVED, b.js RESOLVED!
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'b.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(promptsSeen.length, 2);
+    assert.doesNotMatch(promptsSeen[1], /diff --git a\/a\.js b\/a\.js/, 'Unchanged a.js diff should be omitted even when footer moves across files');
+    assert.match(promptsSeen[1], /diff --git a\/b\.js b\/b\.js/);
+    assert.match(promptsSeen[1], /# Omitted\/Skipped Files/);
+    assert.match(promptsSeen[1], /Incremental follow-up/);
+
+    const r2Data = panels[panels.length - 1].body.data;
+    assert.equal(r2Data.findings.length, 1, 'Finding in unchanged a.js must be carried over');
+    assert.equal(r2Data.findings[0].file, 'a.js');
+    assert.equal(r2Data.findings[0].delta, 'persisting');
+    assert.match(r2Data.summary, /1 persisting in unchanged file/);
+    assert.equal(r2Data.resolvedSinceLastReview.length, 1);
+    assert.equal(r2Data.resolvedSinceLastReview[0].file, 'b.js');
+
+    // Round 3: switching branches disables incremental narrowing and sends full diff!
+    currentBranch = 'feat/other';
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'b.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(promptsSeen.length, 3);
+    assert.match(promptsSeen[2], /diff --git a\/a\.js b\/a\.js/, 'Branch change must send full diff');
+
+    // Round 4: /live-review clear resets incremental baseline so cleared findings are never resurrected!
+    await fakePi.commands.get('live-review').handler('clear', ctx);
+    await fakePi.emit('tool_result', { toolName: 'edit', isError: false, input: { path: 'b.js' } }, ctx);
+    await fakePi.emit('turn_end', {}, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(promptsSeen.length, 4);
+    assert.match(promptsSeen[3], /diff --git a\/a\.js b\/a\.js/, 'Clear must reset incremental file-hash baseline');
+    assert.equal(panels[panels.length - 1].body.data.findings.length, 0);
   } finally {
     globalThis.pichamber = savedPiChamber;
     await fs.rm(tmpDir, { recursive: true, force: true });

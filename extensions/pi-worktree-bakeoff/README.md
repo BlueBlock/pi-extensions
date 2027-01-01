@@ -1,6 +1,6 @@
 # `pi-worktree-bakeoff`
 
-Two-model (or same-model `--thinking`) full-tool coding bakeoff in isolated temporary detached git worktrees for the Pi coding agent and PiChamber (`pichamber.apiVersion: 1`).
+Two-model, `--thinking`, or same-model Config A/B full-tool coding bakeoff in isolated temporary detached git worktrees for the Pi coding agent and PiChamber (`pichamber.apiVersion: 1`).
 
 Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 
@@ -9,7 +9,7 @@ Zero default prompt token overhead (no LLM tools or system-prompt hooks).
 ## Key Features
 
 - **Isolated detached git worktrees:** Both contenders run in separate temporary worktrees under `os.tmpdir()/pi-bakeoff` so your primary working tree stays untouched while both agents edit, build, and run tools freely.
-- **VRAM-safe scheduling & same-model `--thinking` races:** Auto-selects **Parallel** when Model A and Model B use distinct providers and **Sequential** when they share a provider. Supports per-contender `--thinking` levels (`default` / `off` / `low` / `medium` / `high`) to compare reasoning effort on the same model.
+- **VRAM-safe scheduling, `--thinking` races & same-model Config A/B:** Auto-selects **Parallel** when Model A and Model B use distinct providers and **Sequential** when they share a provider. Supports per-contender `--thinking` levels (`default` / `off` / `low` / `medium` / `high`) and optional Model B harness flags (`same`, `no-mcp`, `no-skills`, `no-context-files`, `clean-minimal`) plus extra `--append-system-prompt` text/file overrides to A/B test harness or prompt configurations on the same model.
 - **Safe dependency bootstrap (`link-deps`) & `.pi/bakeoff.json`:** Optionally links existing top-level untracked dependency directories (`node_modules`, `.venv`, `venv`) via Windows directory junctions (no admin needed) or POSIX symlinks so `verifyCmd` (`npm test`, `pytest`, etc.) works out of the box. Linked directories are excluded from `git add -A` diff capture and unlinked **before** worktree removal so host dependencies are never modified or deleted.
 - **Dirty working-tree snapshot base (`git stash create`):** When your primary working tree has uncommitted tracked edits, choose to branch both worktrees from an anonymous `git stash create` snapshot (leaving your working tree and stash stack untouched) or from clean `HEAD`.
 - **Per-file diff tabs, full-width inspection & persisted chat cards:** Inspect multi-file diffs per file with `+ins/-del` badges, click **Full view** (`pichamber.onItem`) for full-width inspection, and review persisted summary cards in the transcript after reload.

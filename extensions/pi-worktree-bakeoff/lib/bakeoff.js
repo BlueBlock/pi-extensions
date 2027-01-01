@@ -70,12 +70,32 @@ export function slugifyTask(task, maxLen = 28) {
   return slug || 'task';
 }
 
-export function createContenderState({ slot, model, thinking = 'default', worktreePath = '' }) {
+export const VALID_HARNESS_PROFILES = Object.freeze(['same', 'no-mcp', 'no-skills', 'no-context-files', 'clean-minimal']);
+
+export function getHarnessProfileArgs(profile = 'same', extraPrompt = '') {
+  const args = [];
+  const p = String(profile || 'same').trim().toLowerCase();
+  if (p === 'no-mcp') args.push('--no-mcp');
+  else if (p === 'no-skills') args.push('--no-skills');
+  else if (p === 'no-context-files') args.push('--no-context-files');
+  else if (p === 'clean-minimal') args.push('--no-mcp', '--no-skills');
+  const extra = String(extraPrompt || '').trim();
+  if (extra) args.push('--append-system-prompt', extra);
+  return args;
+}
+
+export function createContenderState({ slot, model, thinking = 'default', harnessProfile = 'same', extraPrompt = '', worktreePath = '' }) {
+  const tags = [];
+  if (harnessProfile && harnessProfile !== 'same') tags.push(harnessProfile);
+  if (String(extraPrompt || '').trim()) tags.push('+prompt');
+  const baseLabel = slot === 'a' ? 'Model A' : 'Model B';
   return {
     slot, // 'a' | 'b'
-    label: slot === 'a' ? 'Model A' : 'Model B',
+    label: tags.length > 0 ? `${baseLabel} [${tags.join(', ')}]` : baseLabel,
     model: String(model || ''),
     thinking: String(thinking || 'default'),
+    harnessProfile: String(harnessProfile || 'same'),
+    extraPrompt: String(extraPrompt || '').trim(),
     provider: extractProvider(model),
     status: 'waiting', // 'waiting' | 'working' | 'verifying' | 'done' | 'failed' | 'timeout' | 'cancelled'
     worktreePath,

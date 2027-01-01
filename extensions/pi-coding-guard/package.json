@@ -1,0 +1,30 @@
+{
+  "name": "pi-coding-guard",
+  "version": "1.0.0",
+  "description": "Zero-prompt-token coding reliability guard for Pi and PiChamber: edit-mismatch nearest-lines rescue, noisy shell log compaction (KV-cache friendly), and deterministic agent_before_settle verify gate.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "pi-package",
+    "pichamber",
+    "edit-rescue",
+    "verify-gate",
+    "local-llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BlueBlock/pi-extensions.git",
+    "directory": "extensions/pi-coding-guard"
+  },
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "pichamber": {
+    "apiVersion": 1
+  }
+}

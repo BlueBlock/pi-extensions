@@ -1,9 +1,9 @@
 {
   "name": "pi-live-reviewer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
-  "description": "Async over-the-shoulder shadow code reviewer on a second model/GPU for PiChamber and Pi CLI. Zero default prompt overhead, auto-enabled with autonomous Critical self-improvement and toggleable C#/Rust/TypeScript/PowerShell/Python/Go best-practice checklists.",
+  "description": "Async over-the-shoulder shadow and Pre-PR branch code reviewer on a second model/GPU for PiChamber and Pi CLI. Zero default prompt overhead, cross-family auto-pick across model rotations, incremental follow-up diffing, Critical / Crit+Warn self-healing, local defect ledger, rule promotion, and 10 toggleable language/infra checklists.",
   "keywords": [
     "pi-package",
     "pichamber"

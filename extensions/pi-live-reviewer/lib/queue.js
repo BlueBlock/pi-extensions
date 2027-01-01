@@ -174,11 +174,14 @@ export class AutoSteerGuard {
   }
 
   /**
-   * Decide which Critical findings (if any) are eligible to auto-send right now.
+   * Decide which findings (if any) are eligible to auto-send right now.
+   * Supports `critical_only` (Critical findings) and `critical_and_warning`
+   * (Critical + Warning findings), guarded by cooldown, diffHash, fingerprint,
+   * and consecutive-steer caps.
    * Returns `{ allow: boolean, findings: array, reason: string }`.
    */
   evaluate({ mode = 'off', diffHash = '', findings = [] } = {}) {
-    if (mode !== 'critical_only') {
+    if (mode !== 'critical_only' && mode !== 'critical_and_warning') {
       return { allow: false, findings: [], reason: 'disabled' };
     }
     if (this.pausedByCap || this.consecutiveCount >= this.maxConsecutive) {
@@ -194,17 +197,18 @@ export class AutoSteerGuard {
       return { allow: false, findings: [], reason: 'cooldown_active' };
     }
 
+    const allowWarning = mode === 'critical_and_warning';
     const eligible = (findings || []).filter((f) => (
       f
       && !f.dismissed
       && !f.sent
-      && f.severity === 'critical'
+      && (f.severity === 'critical' || (allowWarning && f.severity === 'warning'))
       && f.fingerprint
       && !this.sentFingerprints.has(f.fingerprint)
     ));
 
     if (eligible.length === 0) {
-      return { allow: false, findings: [], reason: 'no_new_critical_findings' };
+      return { allow: false, findings: [], reason: allowWarning ? 'no_new_actionable_findings' : 'no_new_critical_findings' };
     }
 
     return { allow: true, findings: eligible, reason: 'ok' };
